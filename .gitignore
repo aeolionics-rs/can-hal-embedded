@@ -1,4 +1,8 @@
 /target
+/can-hal-esp-hal/target
+/can-hal-esp-hal/*/target
+# The ESP library's lock: check.sh resolves it once per chip, against two esp-hals.
+/can-hal-esp-hal/Cargo.lock
 
 # IDEs and desktop files
 .idea/

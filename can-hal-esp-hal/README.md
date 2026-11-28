@@ -1,0 +1,172 @@
+can-hal-esp-hal
+===============
+
+`no_std` [can-hal](https://github.com/aeolionics-rs/can-hal-rs) backends for
+the ESP32's CAN controllers, over esp-hal's own drivers rather than registers
+of our own. Young: see Known gaps below.
+
+| Chip | Controller | esp-hal driver | esp-hal | Toolchain |
+|---|---|---|---|---|
+| ESP32-S3 | TWAI (classic CAN, SJA1000-like) | `twai` (unstable) | 1.2.3, crates.io | esp 1.97.0.0 |
+| ESP32-C5 | CAN FD (CTU CAN FD core) | `canfd` (unstable) | main, pinned | Rust 1.100.0 |
+
+Each channel confirms its transmissions: it implements our fork's
+`ConfirmedTransmit` and `ReceiveEvents`, reporting each frame handed over once
+its transmission ends, in the order handed over, among the frames received
+and the changes of bus state. It also implements `BusStatus`, `Recover` and
+`Statistics`, and on the C5 `Filterable`. The ordering, the event queue and the
+counts come from [can-common](https://github.com/aeolionics-rs/can-common).
+
+## Layout
+
+- `src/`: the library. One chip feature, `esp32s3` or `esp32c5`, picks
+  the backend: `twai.rs` or `canfd.rs`, with `shared.rs` between them.
+- `esp32s3/`, `esp32c5/`: one workspace per chip, each with a self-test binary
+  that needs no bus and no transceiver: TX and RX on one pin (GPIO4, its
+  halves taken with `split`) make a bus of one node, in self-test mode (S3, with self reception) or loopback
+  self-test (C5).
+- `esp32c5/src/bin/listen.rs`: listen-only on a classic bus at 250 kbit/s
+  (87.5% sample point) through a transceiver, TX GPIO25 held recessive, RX
+  GPIO26; prints the first frames, then a summary every five seconds.
+- `esp32c5/src/bin/send.rs`: normal mode on that bus: per round, more
+  frames than the buffers hold, the last taken aborted, the reports printed.
+  Standard identifiers only (from 0x7A0).
+- `check.sh [esp32s3|esp32c5]`: lints the library for each chip named (both
+  by default), then lints and builds that chip's programs. CI runs it for the
+  C5.
+
+### Why two esp-hals
+
+`canfd` is on esp-hal's main branch only, and main needs Rust 1.100. For the
+S3 that means esp's 1.100.0.0 toolchain, whose Xtensa LLVM miscompiles
+(espressif/llvm-project#139); the esp toolchain stays at 1.97.0.0 until that's
+fixed. esp-hal 1.2.3 builds with 1.97 and has `twai`. So the library asks for
+`esp-hal = "1.2"`, the S3 workspace takes 1.2.3 from crates.io, and the C5
+workspace patches in main at a pinned commit (main still calls itself 1.2.0).
+Each backend only ever compiles against its own chip's esp-hal.
+
+clippy lints only a workspace's own packages, and the library is a path
+dependency of both chip workspaces, so `check.sh` lints it from its own
+directory, once per chip, with that chip's toolchain, target and esp-hal.
+
+## Using it
+
+```rust
+static STATE: State<MyClock, 32> = State::new();
+
+#[esp_hal::handler]
+fn on_can() {
+    STATE.on_interrupt();
+}
+
+// C5: esp-hal's driver, configured and with its pins, then the channel.
+let can = CanFd::new(peripherals.TWAI0, Config::default())?.with_rx(rx).with_tx(tx);
+let mut can = canfd::Can::new(can, &STATE, on_can)?;
+
+// S3: esp-hal's configuration (bit rate, mode, pins, filter), then the channel.
+let config = TwaiConfiguration::new(peripherals.TWAI0, rx, tx, BaudRate::B250K, TwaiMode::Normal);
+let mut can = twai::Can::new(config, &STATE, on_can, Options::default())?;
+```
+
+`MyClock` implements can-common's `Clock`; the self-tests use esp-hal's
+`time::Instant`. The application's interrupt handler calls
+`State::on_interrupt`, which stamps everything it takes in with the clock.
+
+## What each backend does
+
+**C5, CAN FD.** esp-hal's `canfd` has all a confirmed channel needs in its
+public API: transmit buffer states (sent, failed, aborted), abort, buffer
+priorities, and `listen` / `interrupts` / `clear_interrupts`.
+
+- **Order.** The core sends the armed buffer of highest priority, the lowest
+  numbered among equals, whatever order they were armed in. The channel gives
+  the oldest unfinished frame the highest priority and each later one the
+  next lower, raising them, oldest first, as older ones finish, so the order
+  holds at every step. With eight priorities, up to eight frames (or the
+  core's buffer count, if fewer) are in the controller at once.
+- Received frames, FD and classic, with bit-rate switching and the error
+  state indicator; remote frames.
+- `Filterable`: up to three exact mask filters, each standard or extended;
+  a fourth is an error, and the channel then accepts everything.
+- **Retransmission.** `Can::new` sets the core to retransmit each frame until
+  it's sent, as can-hal's `Failure::GaveUp` expects (single-shot or bus-off
+  only). esp-hal's default limit is three, and the core counts a lost
+  arbitration as an attempt: on a NMEA 2000 bus, a request to all for Product
+  Information had every node answering at once, and the C5's device at 0x84
+  got 1 of its 20 frames out. With no limit, all 20, after 95 lost
+  arbitrations.
+
+**S3, TWAI.** esp-hal 1.2.3's blocking `twai` sends and receives frames, but
+keeps the interrupts to itself (`listen` is on a private trait) and doesn't
+report whether a transmission succeeded, nor abort one. The backend reaches
+those through `esp_hal::peripherals::TWAI0::regs()`, public under `unstable`:
+it enables the interrupts and reads (so clears) their status, reads the
+transmission-complete bit, and aborts.
+
+- One transmit buffer, so a capacity of one.
+- A 64-byte receive FIFO, a handful of frames: the handler must run promptly.
+- Self reception (`Options::with_self_reception`) for self-test mode.
+- Not `Filterable`: the acceptance filter only changes in reset mode, off the
+  bus, so it's set in esp-hal's configuration before the channel starts.
+
+## Known gaps
+
+- **On hardware:** the C5 self-test passed on an ESP32-C5-DevKitC-1 (rev v1.2)
+  in loopback self-test on 2026-11-27: 70 frames (classic, and FD of 32 and
+  64 bytes with bit-rate switching) handed over in bursts of five, all
+  reported `Sent` in hand-over order and received in that order, with
+  nothing dropped. The core has 4 transmit buffers, so the capacity is 4; the
+  fifth of each burst was taken all the same, as the first had finished by
+  then. On a real classic bus at 250 kbit/s (listen-only, through a CA-IS3050G
+  transceiver unit), `listen` heard a standard, an extended, an empty, a
+  remote and a short frame from another node, all correct, with no errors.
+  In normal mode on that bus, `send` handed over six frames back to back each
+  round: four taken (the core's four buffers), two refused `Full`; the last
+  taken, aborted while it waited, was reported `Aborted(Confirmed)` after the
+  three `Sent`, in hand-over order, with no errors. Another node's capture
+  of the bus showed the three sent frames in that order every round, and
+  never the aborted one or those refused. Not yet tried: the
+  filters, bus-off and recovery.
+- **The S3 on hardware:** on an AtomS3 Lite's CAN base (CA-IS3050G, TX
+  GPIO5, RX GPIO6), on the same bus, 2026-11-27. `listen` heard another
+  node's six test frames (standard, extended, empty, remote, short, full),
+  all correct; it reads error passive throughout, as esp-hal holds the
+  receive counter at 128 in listen-only mode. `send` in normal mode: of each
+  burst of three, one taken and two refused `Full`; the abort came too late
+  on an idle bus and the frame was reported `Sent`; then five frames handed
+  over one at a time as each report freed the buffer, all `Sent` in order.
+  Another node's capture showed the frames in that order every round and
+  never those refused. No errors.
+- **Found on the S3:** the TWAI's interrupt enables survive a chip reset. An
+  interrupt left on by the program before fired as soon as the handler was
+  bound, before the channel held the driver, and the handler, finding no
+  driver, returned without reading (so clearing) it: an interrupt storm
+  that starved the main thread. The channel now turns the interrupts off and
+  clears them before binding its handler, and clears any that come while it
+  holds no driver.
+- **Timestamps** come from the `Clock` in the interrupt handler. The C5's core
+  stamps received frames itself (`Frame::timestamp`) but not transmissions;
+  using its stamps would need its counter mapped to the clock.
+- **Order between sent and received** frames that finish between two
+  interrupts is the handler's (transmissions first, then receptions), not the
+  bus's. In loopback on the C5 a frame's own copy was sometimes received
+  before its report: the core stores the looped-back frame before it marks
+  the transmit buffer done, so one interrupt can find the frame received and
+  the buffer still in progress.
+- **Classic DLC 9 to 15** is sent as 8 on both: esp-hal's frames take a data
+  frame's DLC from its length. The S3 keeps a received frame's DLC; the C5
+  doesn't (esp-hal's frame gives the payload only).
+- **An abort that ends in failure** on the C5 (the frame had started, then
+  hit its retransmission limit) is reported `Aborted(Confirmed)`, though the
+  frame was on the bus.
+- **No async** (`AsyncReceiveEvents`) yet, nor a waker: the blocking
+  receives spin.
+- **Bus-off on the S3** ends the outstanding frame as given up. Whether the
+  controller really drops it, or sends it after recovery, isn't checked.
+- **esp-hal's own limits**: `canfd` isn't released, and both drivers are
+  unstable. On the S3 the backend reaches past esp-hal's driver to its
+  registers, which a merge into esp-hal would replace with a public API.
+
+## Licence
+
+MIT OR Apache-2.0, at your option.

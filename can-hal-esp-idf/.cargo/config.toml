@@ -1,0 +1,25 @@
+# For building the crate and its examples on their own; a firmware that uses it has its own.
+[build]
+target = "xtensa-esp32s3-espidf"
+
+[target.xtensa-esp32s3-espidf]
+linker = "ldproxy"
+runner = "espflash flash --monitor"
+# libc with picolibc's values (ESP-IDF v6's C library), which esp-idf-sys 0.39 checks for.
+rustflags = ["--cfg", "espidf_time64", "--cfg", "espidf_picolibc"]
+
+[alias]
+# The ESP32-S31 function coreboard: see boards/s31-coreboard/config.toml.
+build-s31-coreboard = ["build", "--release", "--config", "boards/s31-coreboard/config.toml"]
+run-s31-coreboard = ["run", "--release", "--config", "boards/s31-coreboard/config.toml"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[env]
+MCU = "esp32s3"
+ESP_IDF_VERSION = "v6.1.1"
+# Share the ESP-IDF download and tools (~/.espressif) between checkouts.
+ESP_IDF_TOOLS_INSTALL_DIR = "global"
+# esp-idf-sys finds sdkconfig.defaults here.
+CARGO_WORKSPACE_DIR = { value = "", relative = true }

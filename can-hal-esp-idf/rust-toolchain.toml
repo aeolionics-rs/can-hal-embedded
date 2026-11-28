@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026-2026. Aeolionics, LLC
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# The toolchain for the ESP32-S3's Xtensa and the ESP32-S31's RISC-V, installed with `espup install`.
+[toolchain]
+channel = "esp"

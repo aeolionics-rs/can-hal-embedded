@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["can-hal-bxcan", "can-hal-fdcan", "disco-f072b", "nucleo-g431kb"]
+# Workspaces of their own, each with its own toolchain and esp-hal.
+exclude = ["can-hal-esp-hal", "can-hal-esp-idf"]
 
 [workspace.package]
 version = "0.1.0"

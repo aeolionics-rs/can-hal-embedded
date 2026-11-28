@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026-2026. Aeolionics, LLC
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# For building the crate's examples; a firmware that uses it has its own, which should say the
+# same of these.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+# The driver's interrupt handler in IRAM, running even while flash is written (the cache is off
+# then): held off, it lets the controller's 4-frame receive FIFO overrun. The crate's callbacks
+# are in IRAM too.
+CONFIG_TWAI_ISR_CACHE_SAFE=y

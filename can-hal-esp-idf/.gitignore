@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026-2026. Aeolionics, LLC
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+/target
+Cargo.lock
+.embuild/
+
+# IDEs and desktop files
+.idea/
+.vscode/
+*.iml
+.DS_Store
