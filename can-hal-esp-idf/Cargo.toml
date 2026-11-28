@@ -1,0 +1,47 @@
+[package]
+name = "can-hal-esp-idf"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aeolionics-rs/can-hal-embedded"
+publish = false
+description = "The ESP32's on-chip CAN controller (TWAI) on ESP-IDF's twai_node API, for std Rust: frames in and out with their times, error state and bus-off recovery, counts. It knows nothing of the protocols above CAN."
+
+# Its own workspace: it builds for the ESP32's target with its own toolchain.
+[workspace]
+
+[dependencies]
+# Our fork's `aeolionics` branch, for the confirmed-transmission traits, until upstream has them.
+can-hal = { version = "0.4.3", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs" }
+esp-idf-svc = "0.54"
+log = "0.4"
+
+[dev-dependencies]
+anyhow = "1"
+
+[build-dependencies]
+embuild = { version = "0.33.5", features = ["espidf"] }
+
+[[example]]
+name = "loopback"
+# No test harness on the device.
+harness = false
+
+[[example]]
+name = "filters"
+harness = false
+
+[profile.release]
+opt-level = "s"
+
+[profile.dev]
+# Symbols don't take flash space.
+debug = true
+opt-level = "z"
+
+[lints.rust]
+# The chip and its controller, from esp-idf-sys's build.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(esp32c5)', 'cfg(esp32s31)', 'cfg(esp_idf_soc_twai_fd_supported)'] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

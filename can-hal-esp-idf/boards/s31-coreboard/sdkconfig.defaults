@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026-2026. Aeolionics, LLC
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# ESP32-S31 function coreboard: 16 MB of flash. Above 2 MB ESP-IDF gives the chip 64 KB MMU pages,
+# which flash.sh tells espflash.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# Logs on the USB-C connector (USB Serial/JTAG).
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

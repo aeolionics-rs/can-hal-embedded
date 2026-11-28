@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026-2026. Aeolionics, LLC
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# Cargo configuration for the ESP32-S31 function coreboard, used by the aliases in .cargo/config.toml
+# (`cargo build-s31-coreboard --example loopback`). It has its own target directory, as switching chips would
+# otherwise rebuild ESP-IDF every time.
+[build]
+target = "riscv32imafc-esp-espidf"
+# Relative to boards/, the parent of this file's directory.
+target-dir = "../target/s31-coreboard"
+
+[target.riscv32imafc-esp-espidf]
+linker = "ldproxy"
+# Relative to boards/, too.
+runner = "s31-coreboard/flash.sh"
+# libc with picolibc's values (ESP-IDF v6's C library), which esp-idf-sys 0.39 checks for.
+rustflags = ["--cfg", "espidf_time64", "--cfg", "espidf_picolibc"]
+
+[env]
+MCU = "esp32s31"
+# Relative to the crate's directory.
+ESP_IDF_SDKCONFIG_DEFAULTS = "sdkconfig.defaults;boards/s31-coreboard/sdkconfig.defaults"
+# The CAN Unit on the board's J2 header, as the `pins` example found it wired: GPIO 47 carries the
+# bus's traffic, driven by the Unit, and GPIO 48 isn't driven. With a Seeed Grove cable on this pin
+# header, white next to red, white goes to GPIO 48 and yellow to GPIO 47; an M5Stack cable has yellow
+# next to red, the other way round. An example's defaults otherwise; set them to override.
+ESP_TWAI_TX = "48"
+ESP_TWAI_RX = "47"
+

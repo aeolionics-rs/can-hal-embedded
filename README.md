@@ -4,7 +4,8 @@ can-hal-embedded
 [can-hal](https://github.com/can-hal-rs-contributors/can-hal-rs) backends for
 microcontroller CAN controllers whose vendor's HAL has none of its own. Most
 are `no_std` with no HAL dependency, each driving the controller's registers
-itself; those for the ESP32 build on esp-hal's drivers. Their channels confirm transmissions
+itself; those for the ESP32 build on esp-hal's drivers, or for std Rust on
+ESP-IDF's. Their channels confirm transmissions
 (`ConfirmedTransmit` and `ReceiveEvents`): a frame is reported sent when the
 controller says it was acknowledged, in bus order with the frames received.
 They use the confirmed-transmission traits on our
@@ -44,6 +45,10 @@ release workflow regenerates the lockfile before it builds.
   controller (esp-hal's main branch). It isn't in the workspace: each chip
   needs its own toolchain and esp-hal, so it has a workspace per chip, and
   `can-hal-esp-hal/check.sh` lints and builds them. See its README.
+- `can-hal-esp-idf`: the ESP32's TWAI for std Rust on ESP-IDF 6, on its
+  `twai_node` API: the ESP32-S3's classic controller and the ESP32-S31's
+  TWAI-FD. A workspace of its own too, with the `esp` toolchain; its examples
+  are its bench tests. See its README.
 
 The ST crates came from [ferrocan](https://github.com/ferrocan/ferrocan),
 the gs_usb adapter firmware that uses them, with their history. This
