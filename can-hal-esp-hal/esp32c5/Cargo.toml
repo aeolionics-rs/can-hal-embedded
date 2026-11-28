@@ -1,0 +1,35 @@
+[package]
+name = "can-hal-esp-hal-c5"
+description = "Builds and self-tests can-hal-esp-hal's CAN FD backend on the ESP32-C5"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace: the C5 builds with stable Rust against esp-hal's main
+# branch, the only place its CAN FD driver is yet.
+[workspace]
+
+[dependencies]
+can-hal-esp-hal = { path = "..", features = ["esp32c5"] }
+can-hal = { version = "0.4.3", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs", default-features = false }
+esp-hal = { version = "1.2", features = ["esp32c5", "unstable"] }
+esp-bootloader-esp-idf = { git = "https://github.com/esp-rs/esp-hal", rev = "30901fac5ac033b4116542d847265346eabc0052", features = ["esp32c5"] }
+esp-backtrace = { git = "https://github.com/esp-rs/esp-hal", rev = "30901fac5ac033b4116542d847265346eabc0052", features = ["esp32c5", "panic-handler", "println"] }
+esp-println = { git = "https://github.com/esp-rs/esp-hal", rev = "30901fac5ac033b4116542d847265346eabc0052", features = ["esp32c5"] }
+
+# esp-hal's main branch, pinned, for can-hal-esp-hal's `esp-hal = "1.2"` too.
+[patch.crates-io]
+esp-hal = { git = "https://github.com/esp-rs/esp-hal", rev = "30901fac5ac033b4116542d847265346eabc0052" }
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+debug = true
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

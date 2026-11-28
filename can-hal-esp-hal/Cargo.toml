@@ -1,0 +1,32 @@
+[package]
+name = "can-hal-esp-hal"
+description = "can-hal backends for the ESP32's CAN controllers, over esp-hal's drivers: the classic TWAI (ESP32-S3) and the CAN FD controller (ESP32-C5)"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace, so that clippy lints it: check.sh does, once per chip.
+[workspace]
+
+[features]
+# One chip, which picks the backend: the TWAI on the S3, CAN FD on the C5.
+esp32s3 = ["esp-hal/esp32s3"]
+esp32c5 = ["esp-hal/esp32c5"]
+
+[dependencies]
+# What CAN drivers share: transmit ordering, the event queue, Clock, Counts.
+can-common = { version = "0.1.0", git = "https://github.com/aeolionics-rs/can-common" }
+# Our fork's `aeolionics` branch, for the confirmed-transmission traits.
+can-hal = { version = "0.4.3", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs", default-features = false }
+critical-section = "1.2.0"
+# esp-hal's interrupt sets.
+enumset = "1.1"
+# esp-hal 1.2's TWAI driver is non-blocking through nb.
+nb = "1.1"
+# 1.2 from crates.io for the S3; the C5's workspace patches in esp-hal's main
+# branch, the only place its `canfd` driver is yet. Both drivers are unstable.
+esp-hal = { version = "1.2", features = ["unstable"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

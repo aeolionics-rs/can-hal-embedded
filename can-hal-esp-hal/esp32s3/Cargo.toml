@@ -1,0 +1,30 @@
+[package]
+name = "can-hal-esp-hal-s3"
+description = "Builds and self-tests can-hal-esp-hal's TWAI backend on the ESP32-S3"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace: the S3 builds with the esp toolchain against esp-hal 1.2.
+[workspace]
+
+[dependencies]
+can-hal-esp-hal = { path = "..", features = ["esp32s3"] }
+can-hal = { version = "0.4.3", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs", default-features = false }
+esp-hal = { version = "1.2", features = ["esp32s3", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"] }
+esp-backtrace = { version = "0.20", features = ["esp32s3", "panic-handler", "println"] }
+esp-println = { version = "0.18", features = ["esp32s3"] }
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+debug = true
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
