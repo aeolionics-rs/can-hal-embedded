@@ -181,7 +181,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             can.clear_rx_overrun();
         }
         if pending.contains(CanFdInterrupt::BusError) {
-            shared.counts.bus_errors = shared.counts.bus_errors.wrapping_add(1);
+            shared.counts.bus_error();
         }
         if pending.contains(CanFdInterrupt::ArbitrationLost) {
             shared.arbitration_lost = shared.arbitration_lost.wrapping_add(1);

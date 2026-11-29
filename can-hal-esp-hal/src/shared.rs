@@ -70,25 +70,25 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
     /// A frame received at `time`: queued, or dropped and counted if only the
     /// reports owed have room.
     pub(crate) fn received(&mut self, frame: F, time: T) {
-        self.counts.rx_frames = self.counts.rx_frames.wrapping_add(1);
+        self.counts.received();
         if self.spare() {
             // There's room, just checked.
             let _ = self.events.push(Event::Received(Timestamped::new(frame, time)));
         } else {
-            self.counts.rx_dropped = self.counts.rx_dropped.wrapping_add(1);
+            self.counts.dropped();
         }
     }
 
     /// A frame received that can't be one of can-hal's: dropped and counted.
     pub(crate) fn dropped(&mut self) {
-        self.counts.rx_frames = self.counts.rx_frames.wrapping_add(1);
-        self.counts.rx_dropped = self.counts.rx_dropped.wrapping_add(1);
+        self.counts.received();
+        self.counts.dropped();
     }
 
     /// Frames the controller's receive buffer lost, full.
     pub(crate) fn overrun(&mut self) {
-        self.counts.rx_overruns = self.counts.rx_overruns.wrapping_add(1);
-        self.counts.rx_dropped = self.counts.rx_dropped.wrapping_add(1);
+        self.counts.overrun();
+        self.counts.dropped();
     }
 
     /// Queues the reports of the oldest transmissions, as far as they have
@@ -97,14 +97,14 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
         while let Some((id, done)) = self.outstanding.pop_report() {
             let outcome = match done {
                 Done::Sent(time) => {
-                    self.counts.tx_frames = self.counts.tx_frames.wrapping_add(1);
+                    self.counts.sent();
                     Outcome::Sent(time)
                 }
                 // Both controllers say a frame was aborted only if it never
                 // started; one that had started finishes sent or failed.
                 Done::Aborted => Outcome::Aborted(Abort::Confirmed),
                 Done::GaveUp => {
-                    self.counts.tx_failed = self.counts.tx_failed.wrapping_add(1);
+                    self.counts.failed();
                     Outcome::Failed(Failure::GaveUp)
                 }
             };
@@ -129,13 +129,13 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
     pub(crate) fn statistics(&self) -> BusStatistics {
         let counts = self.counts;
         let mut statistics = BusStatistics::default();
-        statistics.rx_frames = Some(u64::from(counts.rx_frames));
-        statistics.tx_frames = Some(u64::from(counts.tx_frames));
-        statistics.rx_dropped = Some(u64::from(counts.rx_dropped));
-        statistics.rx_overruns = Some(u64::from(counts.rx_overruns));
+        statistics.rx_frames = Some(counts.rx_frames);
+        statistics.tx_frames = Some(counts.tx_frames);
+        statistics.rx_dropped = Some(counts.rx_dropped);
+        statistics.rx_overruns = Some(counts.rx_overruns);
         statistics.arbitration_lost = Some(u64::from(self.arbitration_lost));
-        statistics.bus_errors = Some(u64::from(counts.bus_errors));
-        statistics.tx_failed = Some(u64::from(counts.tx_failed));
+        statistics.bus_errors = Some(counts.bus_errors);
+        statistics.tx_failed = Some(counts.tx_failed);
         statistics
     }
 }

@@ -198,7 +198,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         // interrupt, which lasts while the FIFO holds a frame.
         let int = r.int_raw().read();
         if int.bus_err_int_st().bit_is_set() {
-            shared.counts.bus_errors = shared.counts.bus_errors.wrapping_add(1);
+            shared.counts.bus_error();
             // Reading the capture arms it, and the interrupt, again.
             let _ = r.err_code_cap().read();
         }
