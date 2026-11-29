@@ -108,6 +108,7 @@ version = "0.0.0"
 dependencies = [
  "can-hal-esp-hal",
  "can-hal-rs",
+ "critical-section",
  "esp-backtrace",
  "esp-bootloader-esp-idf",
  "esp-hal",

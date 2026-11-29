@@ -29,7 +29,7 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
   that needs no bus and no transceiver: TX and RX on one pin (GPIO4, its
   halves taken with `split`) make a bus of one node, in self-test mode (S3, with self reception) or loopback
   self-test (C5).
-- `esp32/`: `selftest` (on G26), `listen` and `abort` for an M5Stack Core2 (the
+- `esp32/`: `selftest` (on G26), `listen`, `abort` and `errata` for an M5Stack Core2 (the
   original, with an AXP192) with a CAN unit on its Grove port A (TX G32, RX
   G33; `ESP_TWAI_TX`, `ESP_TWAI_RX` otherwise). Each first turns on the 5 V
   the Core2's PMU gives the port, as M5Stack's M5Unified does.
@@ -136,13 +136,19 @@ layout while the chips' PACs name the fields differently.
   outstanding with the transmit buffer free as finished, as a transmit
   interrupt can be lost when the interrupt register is read on the cycle it
   comes (`INTR_LOST`), and with a frame outstanding looks for that from
-  `try_receive_event` too, as no interrupt comes then. **Not yet worked
-  around:** a bus error in a frame's data or CRC field can spoil the next
-  frame's data (`RX_FRAME`); an overrun that fills the 64-frame count leaves
-  the receive FIFO unrecoverable (`RX_FIFO`); and bus-off recovery can stall
-  with the receive error counter non-zero (`BUSOFF_REC`). ESP-IDF resets the
-  controller for the first two. Until this backend does, don't trust the
-  ESP32 with data on a bus with errors.
+  `try_receive_event` too, as no interrupt comes then. A bus error in a
+  received frame's data or CRC field (or an "other" error at its ACK
+  delimiter) can spoil the next frame's data (`RX_FRAME`), and an overrun can
+  leave the receive FIFO unrecoverable once its count reaches 64 (`RX_FIFO`):
+  for both the channel resets the controller, as ESP-IDF does, saving and
+  restoring the configuration and error counters a reset clears. It resets on
+  such a bus error, on 62 frames counted, and on any overrun, as esp-hal 1.2.3
+  doesn't see an overrun on the ESP32 (fixed on its main branch); a frame read
+  as an overrun happens is dropped as possibly spoiled. A reset loses the
+  frames in the FIFO (counted dropped) and cancels the frame being sent, which
+  is sent again (or, asked back, reported `Aborted(Unconfirmed)`). **Not yet
+  worked around:** bus-off recovery can stall with the receive error counter
+  non-zero (`BUSOFF_REC`).
 
 - One transmit buffer, so a capacity of one.
 - A 64-byte receive FIFO, a handful of frames: the handler must run promptly.
@@ -186,7 +192,14 @@ layout while the chips' PACs name the fields differently.
   the 92 frames reported `Aborted(Confirmed)`, none went; of 108 reported
   `Unconfirmed`, 105 went; every frame not aborted was sent and reported
   `Sent`. The Core2 draws about 525 mA from USB once the PMU is set up,
-  most of it charging its battery.
+  most of it charging its battery. `errata`, listening for a minute to a
+  flood of one payload from a node that makes bus errors, with interrupts
+  held off for 60 ms every 2 s from 30 s on to overrun the FIFO: before the
+  resets, 746 of 54,754 frames were corrupt (their bytes rotated) and after
+  the first holds no flood frame came again, only garbage; with them, none
+  of 93,101 was corrupt, and frames kept coming after every hold. `abort`
+  under that flood: none of the 97 frames reported `Aborted(Confirmed)` went,
+  every frame not aborted was sent and reported `Sent`, none twice.
 - **The C6 on hardware:** an M5Stack NanoC6 (ESP32-C6 rev v0.1) with a
   CA-IS3050G CAN unit on its Grove port, on the same bus, 2026-11-29.
   `selftest` ran both controllers at once, each hearing its own frames only.

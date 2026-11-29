@@ -168,6 +168,10 @@ struct Inner<T, const N: usize> {
     controller: Controller,
     shared: Shared<CanFrame, T, N, SLOTS>,
     options: Options,
+    /// The ESP32 only: the frame in the transmit buffer, to send again if a
+    /// reset of the controller cancels it ([`esp32::reset`]).
+    #[cfg(feature = "esp32")]
+    sending: Option<EspTwaiFrame>,
 }
 
 impl<C: Clock, const N: usize> State<C, N> {
@@ -185,6 +189,8 @@ impl<C: Clock, const N: usize> State<C, N> {
                 controller: Controller::Twai0,
                 shared: Shared::new(),
                 options: Options { self_reception: false },
+                #[cfg(feature = "esp32")]
+                sending: None,
             })),
         }
     }
@@ -243,10 +249,18 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         // Reading the interrupt register clears it, all but the receive
         // interrupt, which lasts while the FIFO holds a frame.
         let int = r.int_raw().read();
+        #[cfg(feature = "esp32")]
+        let mut spoiled = false;
         if int.bus_err_int_st().bit_is_set() {
             shared.counts.bus_error();
             // Reading the capture arms it, and the interrupt, again.
-            let _ = r.err_code_cap().read();
+            let capture = r.err_code_cap().read().bits();
+            #[cfg(feature = "esp32")]
+            {
+                spoiled = esp32::spoils_next_frame(capture);
+            }
+            #[cfg(not(feature = "esp32"))]
+            let _ = capture;
         }
         if int.arb_lost_int_st().bit_is_set() {
             shared.arbitration_lost = shared.arbitration_lost.wrapping_add(1);
@@ -272,8 +286,20 @@ impl<T: Clone, const N: usize> Inner<T, N> {
                 let _ = shared.outstanding.finish(SLOT, sent.then(|| now.clone()));
             }
         }
+        // The ESP32's receive errata: the controller is reset, losing the
+        // frames in its FIFO, before any is read.
+        #[cfg(feature = "esp32")]
+        esp32::reset_if_needed(twai, shared, &mut self.sending, spoiled);
         loop {
             match twai.receive() {
+                // The ESP32: an overrun while the FIFO is read can spoil the
+                // frame just read, so it is dropped, and the controller reset.
+                #[cfg(feature = "esp32")]
+                Ok(_) if esp32::overrun() => {
+                    shared.dropped();
+                    esp32::reset_if_needed(twai, shared, &mut self.sending, false);
+                    break;
+                }
                 Ok(frame) => match decode(&frame) {
                     Some(frame) => shared.received(frame, now.clone()),
                     None => shared.dropped(),
@@ -418,6 +444,10 @@ impl<C: Clock, const N: usize> ConfirmedTransmit<CanFrame> for Can<C, N> {
             }
             match twai.transmit(&frame) {
                 Ok(()) => {
+                    #[cfg(feature = "esp32")]
+                    {
+                        inner.sending = Some(frame);
+                    }
                     let id = shared.take_id();
                     shared.outstanding.push(id, SLOT);
                     Ok(id)
@@ -527,5 +557,127 @@ impl<C: Clock, const N: usize> Statistics for Can<C, N> {
 
     fn statistics(&self) -> Result<BusStatistics, Error> {
         Ok(self.state.with(|inner| inner.shared.statistics()))
+    }
+}
+
+/// The ESP32's receive errata, worked around as ESP-IDF does it, by resetting
+/// the controller (ESP-IDF's `TWAI_LL_HAS_RX_FRAME_ISSUE` and
+/// `TWAI_LL_HAS_RX_FIFO_ISSUE`):
+///
+/// - A bus error in a received frame's data or CRC field, or an "other" error
+///   at its ACK delimiter, can spoil the data of the next frame received.
+/// - A receive FIFO overrun can leave the FIFO unrecoverable once its count of
+///   frames reaches 64; ESP-IDF resets from 62. esp-hal 1.2.3 doesn't see
+///   an overrun on the ESP32 (fixed on its main branch), so the overrun bit
+///   is read here and an overrun resets the controller too.
+///
+/// A reset loses the frames in the FIFO, counted as dropped, and cancels the
+/// frame being sent, which is sent again (or, if it was asked back, reported
+/// [`Abort::Unconfirmed`]).
+#[cfg(feature = "esp32")]
+mod esp32 {
+    use can_hal::Abort;
+    use esp_hal::peripherals::{DPORT, TWAI0};
+    use esp_hal::twai::EspTwaiFrame;
+
+    use super::{Driver, SLOT, SLOTS, STATUS_TX_BUFFER_FREE, Shared};
+
+    /// The error capture's direction bit, set for an error while receiving,
+    /// its type field's "other" value, and its segments of a frame's data
+    /// field, CRC sequence and ACK delimiter.
+    const CAPTURE_RECEIVING: u32 = 1 << 5;
+    const CAPTURE_TYPE_OTHER: u32 = 0b11;
+    const SEGMENT_DATA: u32 = 10;
+    const SEGMENT_CRC: u32 = 8;
+    const SEGMENT_ACK_DELIMITER: u32 = 27;
+    /// The status register's data-overrun bit.
+    const STATUS_OVERRUN: u32 = 1 << 1;
+    /// The count of frames in the receive FIFO at which ESP-IDF resets.
+    const FIFO_COUNT_LIMIT: u32 = 62;
+    /// The mode register's reset-mode bit.
+    const MODE_RESET: u32 = 1;
+
+    /// Whether the receive FIFO has overrun since the controller was last reset.
+    pub(super) fn overrun() -> bool {
+        TWAI0::regs().status().read().bits() & STATUS_OVERRUN != 0
+    }
+
+    /// Whether a bus error, by its capture, can have spoiled the next frame.
+    pub(super) fn spoils_next_frame(capture: u32) -> bool {
+        let segment = capture & 0x1F;
+        let other = (capture >> 6) & 0b11 == CAPTURE_TYPE_OTHER;
+        capture & CAPTURE_RECEIVING != 0 && (segment == SEGMENT_DATA || segment == SEGMENT_CRC || (segment == SEGMENT_ACK_DELIMITER && other))
+    }
+
+    /// Resets the controller if a bus error has `spoiled` the next frame, or
+    /// its receive FIFO has overrun or holds too many frames.
+    pub(super) fn reset_if_needed<F, T: Clone, const N: usize>(twai: &mut Driver, shared: &mut Shared<F, T, N, SLOTS>, sending: &mut Option<EspTwaiFrame>, spoiled: bool) {
+        let r = TWAI0::regs();
+        let status = r.status().read().bits();
+        let count = r.rx_message_cnt().read().bits() & 0x7F;
+        let overran = status & STATUS_OVERRUN != 0;
+        if !(spoiled || overran || count >= FIFO_COUNT_LIMIT) {
+            return;
+        }
+        // A frame in the transmit buffer is cancelled by the reset.
+        let cancelled = status & STATUS_TX_BUFFER_FREE == 0;
+        reset();
+        if overran {
+            shared.overrun();
+        }
+        for _ in 0..count {
+            shared.dropped();
+        }
+        if cancelled {
+            if shared.withdrawn.take().is_some() {
+                // Cut off, if it had started: it may have gone, just.
+                shared.finish_withdrawn(SLOT, Abort::Unconfirmed);
+            } else if let Some(frame) = sending.as_ref() {
+                // As ESP-IDF does: should it have finished just before the
+                // reset, it goes twice.
+                let _ = twai.transmit(frame);
+            }
+        }
+    }
+
+    /// Resets the controller and sets it up again as it was: its mode,
+    /// interrupt enables, bit timing, error warning limit, acceptance filter
+    /// and error counters, which the reset clears.
+    fn reset() {
+        let r = TWAI0::regs();
+        // In reset mode, the controller stops, and its configuration can be
+        // read and written.
+        // SAFETY: setting the reset-mode bit, the others as they are.
+        r.mode().modify(|m, w| unsafe { w.bits(m.bits() | MODE_RESET) });
+        let mode = r.mode().read().bits();
+        let enables = r.int_ena().read().bits();
+        let timing = [r.bus_timing_0().read().bits(), r.bus_timing_1().read().bits()];
+        let warning = r.err_warning_limit().read().bits();
+        // In reset mode, the data registers 0 to 7 are the acceptance code and
+        // mask.
+        let filter: [u32; 8] = core::array::from_fn(|i| r.data(i).read().bits());
+        let errors = [r.rx_err_cnt().read().bits(), r.tx_err_cnt().read().bits()];
+        let divider = r.clock_divider().read().bits();
+        DPORT::regs().perip_rst_en().modify(|_, w| w.twai_rst().set_bit());
+        DPORT::regs().perip_rst_en().modify(|_, w| w.twai_rst().clear_bit());
+        // SAFETY: writes, in reset mode, of the values read above, the clock
+        // divider first, as it holds the extended layout the others are in.
+        unsafe {
+            r.mode().modify(|m, w| w.bits(m.bits() | MODE_RESET));
+            r.clock_divider().write(|w| w.bits(divider));
+            r.bus_timing_0().write(|w| w.bits(timing[0]));
+            r.bus_timing_1().write(|w| w.bits(timing[1]));
+            r.err_warning_limit().write(|w| w.bits(warning));
+            for (i, value) in filter.iter().enumerate() {
+                r.data(i).write(|w| w.bits(*value));
+            }
+            r.rx_err_cnt().write(|w| w.bits(errors[0]));
+            r.tx_err_cnt().write(|w| w.bits(errors[1]));
+            r.int_ena().write(|w| w.bits(enables));
+            r.mode().write(|w| w.bits(mode));
+            r.mode().write(|w| w.bits(mode & !MODE_RESET));
+        }
+        // What the reset raised, read and so cleared.
+        let _ = r.int_raw().read();
     }
 }
