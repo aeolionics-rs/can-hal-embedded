@@ -26,6 +26,12 @@ pub(crate) struct Shared<F, T, const N: usize, const SLOTS: usize> {
     pub(crate) bus_state: BusState,
     pub(crate) counts: Counts,
     pub(crate) arbitration_lost: u32,
+    /// The S3's TWAI only: the frame in its one buffer was asked back, and whether the controller
+    /// was seen to withdraw it before it started ([`twai`](crate::twai)'s `abort`).
+    #[cfg(feature = "esp32s3")]
+    pub(crate) withdrawn: Option<Abort>,
+    /// A transmission aborted that may have gone, reported [`Abort::Unconfirmed`].
+    unconfirmed: Option<TransmitId>,
 }
 
 impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
@@ -45,6 +51,20 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
             bus_state: BusState::ErrorActive,
             counts: Counts::new(),
             arbitration_lost: 0,
+            #[cfg(feature = "esp32s3")]
+            withdrawn: None,
+            unconfirmed: None,
+        }
+    }
+
+    /// The frame in `slot`, asked back, has finished: aborted, for sure if `abort` says so, or
+    /// perhaps sent.
+    #[cfg(feature = "esp32s3")]
+    pub(crate) fn finish_withdrawn(&mut self, slot: u8, abort: Abort) {
+        if let Some(finished) = self.outstanding.finish(slot, None)
+            && abort == Abort::Unconfirmed
+        {
+            self.unconfirmed = Some(finished.id);
         }
     }
 
@@ -100,8 +120,13 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
                     self.counts.sent();
                     Outcome::Sent(time)
                 }
-                // Both controllers say a frame was aborted only if it never
-                // started; one that had started finishes sent or failed.
+                // The C5's controller says a frame was aborted only if it
+                // never started; the S3's, only when its abort was seen to
+                // take effect at once, or else it may have gone.
+                Done::Aborted if self.unconfirmed == Some(id) => {
+                    self.unconfirmed = None;
+                    Outcome::Aborted(Abort::Unconfirmed)
+                }
                 Done::Aborted => Outcome::Aborted(Abort::Confirmed),
                 Done::GaveUp => {
                     self.counts.failed();

@@ -13,7 +13,8 @@
 //! 1. Three frames handed over back to back. The TWAI has one transmit
 //!    buffer, so the second and third are refused `Full`.
 //! 2. The frame taken aborted at once: on an idle bus its transmission has
-//!    started by then, so it's reported `Sent`; if it had to wait, `Aborted`.
+//!    started by then, so it goes, but is reported `Aborted(Unconfirmed)`,
+//!    as the controller can't say so; if it had to wait, `Aborted(Confirmed)`.
 //! 3. Then frames handed over one at a time as each report frees the buffer,
 //!    five in all, to show the reports in order.
 

@@ -11,7 +11,8 @@
 //! 2. With room for 1, a second frame is refused until the first is reported.
 //! 3. With room for 2, an abort of the second frame, which the driver has queued, is accepted but
 //!    it goes; an abort of the first is reported in its place, before the second: on an ESP32-S3,
-//!    as an unconfirmed abort, as its controller can't say whether the frame went.
+//!    as an unconfirmed abort, as with a frame behind it the controller can't say which it
+//!    withdrew.
 //! 4. The error state and counters can be read.
 //!
 //! CAN TX and RX on GPIO 5 and 6, as on M5Stack's Atomic CAN Base; set them with `ESP_TWAI_TX`

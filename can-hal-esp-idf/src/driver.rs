@@ -660,20 +660,24 @@ impl Twai {
 
     /// Asks the controller to abort the frame in its buffer, unless it has started. The controller
     /// says it finished through [`recv`](Self::recv), as for any frame: **with success**, sent or
-    /// not, on an ESP32-S3 (seen there); without, if it didn't go, on an ESP32-S31 (by its driver's
-    /// source, and counted in [`Status::tx_failed`]). [`release`](Self::release) frees the slot, if a
-    /// failure left it held. Frames in the driver's queue go on to the buffer as ever: the driver has
-    /// no way to take those back, and on an ESP32-S31 only its first buffer is aborted, so give
-    /// frames one at a time to use this.
+    /// not, on an ESP32-S3 (seen on the bus: it marks the transmission complete on an abort, and
+    /// counts it in [`Status::tx_sent`]); without, if it didn't go, on an ESP32-S31 (by its
+    /// driver's source, and counted in [`Status::tx_failed`]). [`release`](Self::release) frees
+    /// the slot, if a failure left it held. Frames in the driver's queue go on to the buffer as
+    /// ever: the driver has no way to take those back, and on an ESP32-S31 only its first buffer is
+    /// aborted, so give frames one at a time to use this.
+    ///
+    /// Returns whether the controller is sure it withdrew the frame before it started, which only
+    /// an ESP32-S3 says, from its status just before and after: then its word of success means
+    /// only that the abort took. Otherwise the frame may yet go: an ESP32-S31 says whether it did
+    /// when it finishes, an ESP32-S3 doesn't.
     ///
     /// # Panics
     ///
     /// If another thread panicked holding the controller.
-    pub fn abort(&self) {
+    pub fn abort(&self) -> bool {
         let node = self.node.lock().unwrap();
-        if node.handle.is_some() {
-            chip::abort();
-        }
+        node.handle.is_some() && chip::abort()
     }
 
     /// Frees `slot`, whose frame the controller finished with and whose sender doesn't want it sent

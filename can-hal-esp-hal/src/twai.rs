@@ -46,7 +46,7 @@ use core::cell::RefCell;
 use core::fmt;
 use core::time::Duration;
 
-use can_hal::{AbortError, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
+use can_hal::{Abort, AbortError, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
 use critical_section::Mutex;
 use esp_hal::Blocking;
 use esp_hal::interrupt::InterruptHandler;
@@ -207,10 +207,16 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             let _ = r.arb_lost_cap().read();
         }
         if int.tx_int_st().bit_is_set() {
-            // The buffer is free again: sent if the controller says the
-            // transmission completed; if not, aborted as asked, or given up.
-            let sent = r.status().read().tx_complete().bit_is_set();
-            let _ = shared.outstanding.finish(SLOT, sent.then(|| now.clone()));
+            // The buffer is free again. A frame asked back: the controller
+            // marks the transmission complete on an abort whether or not it
+            // went (seen on the bus), so what `abort` saw says. Otherwise sent
+            // if the controller says the transmission completed, or given up.
+            if let Some(abort) = shared.withdrawn.take() {
+                shared.finish_withdrawn(SLOT, abort);
+            } else {
+                let sent = r.status().read().tx_complete().bit_is_set();
+                let _ = shared.outstanding.finish(SLOT, sent.then(|| now.clone()));
+            }
         }
         loop {
             match twai.receive() {
@@ -363,12 +369,28 @@ impl<C: Clock, const N: usize> ConfirmedTransmit<CanFrame> for Can<C, N> {
     }
 
     /// Asks the controller to abort the frame in its buffer, which it does
-    /// only if the frame hasn't started.
+    /// only if the frame hasn't started. The controller marks the
+    /// transmission complete either way, so the frame is reported
+    /// [`Abort::Confirmed`](can_hal::Abort::Confirmed) only if it wasn't
+    /// transmitting just before the abort and the buffer was free just after
+    /// (on the bus, none of those went), and otherwise
+    /// [`Abort::Unconfirmed`](can_hal::Abort::Unconfirmed): it may yet win
+    /// arbitration and go, or lose it and be dropped.
     fn abort(&mut self, id: TransmitId) -> Result<(), AbortError<Error>> {
         self.with(|_, shared, _| {
-            if shared.outstanding.request_abort(id).is_some() {
-                TWAI0::regs().cmd().write(|w| w.abort_tx().set_bit());
+            if shared.outstanding.request_abort(id).is_none() {
+                return;
             }
+            let r = TWAI0::regs();
+            let before = r.status().read();
+            // Finished already: its interrupt says how.
+            if before.tx_buf_st().bit_is_set() {
+                return;
+            }
+            r.cmd().write(|w| w.abort_tx().set_bit());
+            let after = r.status().read();
+            let withdrawn = !before.tx_st().bit_is_set() && after.tx_buf_st().bit_is_set();
+            shared.withdrawn = Some(if withdrawn { Abort::Confirmed } else { Abort::Unconfirmed });
         });
         Ok(())
     }
