@@ -557,6 +557,12 @@ impl<C: Clock, const N: usize> Recover for Can<C, N> {
         let controller = self.controller;
         self.with(|twai, _, _| {
             if starts_recovery(twai.is_bus_off(), regs!(controller).mode().read().bits()) {
+                // The ESP32: receive errors after going bus-off can leave the
+                // receive error counter non-zero, and recovery stalled.
+                #[cfg(feature = "esp32")]
+                if twai.receive_error_count() != 0 {
+                    esp32::clear_receive_errors();
+                }
                 twai.initiate_recovery();
             }
         });
@@ -613,6 +619,26 @@ mod esp32 {
     const STATUS_OVERRUN: u32 = 1 << 1;
     /// The count of frames in the receive FIFO at which ESP-IDF resets.
     const FIFO_COUNT_LIMIT: u32 = 62;
+
+    /// Clears the receive error counter of a controller bus-off (ESP-IDF's
+    /// `TWAI_LL_HAS_BUSOFF_REC_ISSUE`): receive errors around going bus-off
+    /// can leave it non-zero, and recovery, which needs both counters at 0,
+    /// then never finishes. Writing the transmit error counter 0 and then
+    /// 255, in the reset mode going bus-off puts it in, takes it bus-off
+    /// again, which clears the receive error counter. ESP-IDF does this on
+    /// going bus-off, in its interrupt handler; the counter was seen to rise
+    /// again after that, so [`Recover::recover`](can_hal::Recover::recover)
+    /// does it, just before the recovery starts. The interrupt going bus-off
+    /// again raises is left to the handler, which finds the state unchanged.
+    pub(super) fn clear_receive_errors() {
+        let r = TWAI0::regs();
+        // SAFETY: the error counters can be written in reset mode, which
+        // going bus-off sets.
+        unsafe {
+            r.tx_err_cnt().write(|w| w.bits(0));
+            r.tx_err_cnt().write(|w| w.bits(255));
+        }
+    }
 
     /// Whether the receive FIFO has overrun since the controller was last reset.
     pub(super) fn overrun() -> bool {

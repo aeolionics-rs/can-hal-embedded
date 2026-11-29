@@ -29,8 +29,9 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
   that needs no bus and no transceiver: TX and RX on one pin (GPIO4, its
   halves taken with `split`) make a bus of one node, in self-test mode (S3, with self reception) or loopback
   self-test (C5).
-- `esp32/`: `selftest` (on G26), `listen`, `abort`, `errata` and `busoff` (bus-off
-  and `recover`, with no bus: TX G26, RX G27 not joined) for an M5Stack Core2 (the
+- `esp32/`: `selftest` (on G26), `listen`, `abort`, `errata`, `busoff` (bus-off
+  and `recover`, with no bus: TX G26, RX G27 not joined) and `busoff_rec` (the
+  same, with noise driven on RX) for an M5Stack Core2 (the
   original, with an AXP192) with a CAN unit on its Grove port A (TX G32, RX
   G33; `ESP_TWAI_TX`, `ESP_TWAI_RX` otherwise). They set up the controller
   only: a board that needs more (the Core2's PMU has to turn on the 5 V of
@@ -149,9 +150,16 @@ layout while the chips' PACs name the fields differently.
   doesn't see an overrun on the ESP32 (fixed on its main branch); a frame read
   as an overrun happens is dropped as possibly spoiled. A reset loses the
   frames in the FIFO (counted dropped) and cancels the frame being sent, which
-  is sent again (or, asked back, reported `Aborted(Unconfirmed)`). **Not yet
-  worked around:** bus-off recovery can stall with the receive error counter
-  non-zero (`BUSOFF_REC`).
+  is sent again (or, asked back, reported `Aborted(Unconfirmed)`). Receive
+  errors around going bus-off can leave the receive error counter non-zero,
+  and recovery, which needs both counters at 0, then never finishes
+  (`BUSOFF_REC`): `recover` clears it first, by writing the transmit error
+  counter 0 and then 255, which takes the controller bus-off again. ESP-IDF
+  does that on going bus-off, in its interrupt handler; here the counter was
+  seen to rise again after that, so `recover` does it, just before the
+  recovery starts. With noise driven on RX (the `busoff_rec` program), 60
+  of 60 recoveries finished, 16 of them from a receive error counter of 8 to
+  128, where without it one stalled within 8.
 
 - One transmit buffer, so a capacity of one.
 - A 64-byte receive FIFO, a handful of frames: the handler must run promptly.
@@ -202,6 +210,7 @@ layout while the chips' PACs name the fields differently.
   of 93,101 was corrupt, and frames kept coming after every hold. `abort`
   under that flood: none of the 97 frames reported `Aborted(Confirmed)` went,
   every frame not aborted was sent and reported `Sent`, none twice.
+  `busoff` passed, and `busoff_rec` as above.
 - **The C6 on hardware:** an M5Stack NanoC6 (ESP32-C6 rev v0.1) with a
   CA-IS3050G CAN unit on its Grove port, on the same bus, 2026-11-29.
   `selftest` ran both controllers at once, each hearing its own frames only.
