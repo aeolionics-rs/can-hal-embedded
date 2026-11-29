@@ -8,7 +8,8 @@
 //! asks for every other one back at once. Watch the bus (`candump can0,1CFFF100:1FFFFF00`): the
 //! frames taken back have an odd last byte in their id, and none should appear; all the others
 //! should. It logs what the channel reported of each kind: on an ESP32-S3 an aborted frame is
-//! reported `Aborted(Unconfirmed)`, as its controller says it finished either way; on an ESP32-S31
+//! reported `Aborted(Confirmed)` when the controller was seen to withdraw it before it started, and
+//! otherwise `Aborted(Unconfirmed)`, as it says it finished either way; on an ESP32-S31
 //! `Aborted(Confirmed)`, or `Sent` if it went. CAN TX and RX on GPIO 5 and 6, as on M5Stack's Atomic
 //! CAN Base; set them with `ESP_TWAI_TX` and `ESP_TWAI_RX` at build time.
 

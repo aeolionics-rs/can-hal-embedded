@@ -28,20 +28,35 @@ mod twai {
     /// (`TWAI_CMD_REG`).
     const COMMAND: u32 = 0x04;
     const COMMAND_ABORT: u32 = 1 << 1;
-    /// The status register, and in it the bit that marks the frame at the head of the receive FIFO
-    /// as one that overran it (`TWAI_STATUS_REG`); and the count of frames in the FIFO.
+    /// The status register (`TWAI_STATUS_REG`), and in it the bits that say the transmit buffer is
+    /// free, that the controller is transmitting (arbitration included), and that marks the frame
+    /// at the head of the receive FIFO as one that overran it; and the count of frames in the FIFO.
     const STATUS: u32 = 0x08;
+    const STATUS_TX_BUFFER_FREE: u32 = 1 << 2;
+    const STATUS_TRANSMITTING: u32 = 1 << 5;
     const STATUS_MISS: u32 = 1 << 8;
     const RX_MESSAGE_COUNT: u32 = 0x74;
 
     /// How many frames the controller can hold to send.
     pub const TX_BUFFERS: usize = 1;
 
-    /// Aborts the frame in the transmit buffer, unless it has started.
-    pub(crate) fn abort() {
+    /// Aborts the frame in the transmit buffer, unless it has started, and returns whether it is
+    /// sure the frame was withdrawn before it started: the controller wasn't transmitting just
+    /// before the abort, and its buffer was free just after. The controller marks the transmission
+    /// complete on an abort whether or not the frame went, so that is all it says: on a busy bus,
+    /// none of the frames this said were withdrawn went, while of the rest most went and some lost
+    /// arbitration and didn't. A buffer free before the abort holds no frame to abort.
+    pub(crate) fn abort() -> bool {
+        // SAFETY: reads of the status register, which have no side effects.
+        let status = || unsafe { ptr::read_volatile((DR_REG_TWAI_BASE + STATUS) as *const u32) };
+        let before = status();
+        if before & STATUS_TX_BUFFER_FREE != 0 {
+            return false;
+        }
         // SAFETY: a write to the command register. The register is write-only and each bit a
         // command, so it disturbs none the driver gives.
         unsafe { ptr::write_volatile((DR_REG_TWAI_BASE + COMMAND) as *mut u32, COMMAND_ABORT) };
+        before & STATUS_TRANSMITTING == 0 && status() & STATUS_TX_BUFFER_FREE != 0
     }
 
     /// With a frame just read from the receive FIFO: whether the next is one the FIFO had no room
@@ -95,10 +110,12 @@ mod twaifd {
 
     /// Aborts the frame in the first transmit buffer, unless it has started: a frame sent one at a
     /// time always goes there, as the driver gives a controller with nothing to do its first buffer.
-    pub(crate) fn abort() {
+    /// Returns `false`: this controller says itself whether an aborted frame went.
+    pub(crate) fn abort() -> bool {
         // SAFETY: a write to the transmit command register, a command to one buffer and no other.
         // The controller ignores it if the buffer isn't waiting to send.
         unsafe { ptr::write_volatile((BASE + TX_COMMAND) as *mut u32, TX_COMMAND_ABORT | TX_BUFFER_0) };
+        false
     }
 
     /// With a frame just read from the receive buffer: whether it overran since the last call, and

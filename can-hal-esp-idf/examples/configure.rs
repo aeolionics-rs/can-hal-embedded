@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
     let twai = Arc::new(common::twai());
     check("stopped at first", !twai.status().running && twai.status().state.is_none());
     check("refuses a frame stopped", twai.send(&Frame::from(&frame), 0).is_err());
-    twai.abort();
+    check("abort claims nothing, stopped", !twai.abort());
     check("retry refused, stopped", twai.retry(0).is_err());
     check("recovery refused, stopped", twai.recover().is_err());
 

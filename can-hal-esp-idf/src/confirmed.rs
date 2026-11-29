@@ -17,9 +17,10 @@
 //! - **An abort** withdraws the oldest frame outstanding, the one in the controller's buffer, if
 //!   its transmission hasn't started; frames queued behind it can't be taken back, so a sender
 //!   that must be able to withdraw any of its frames hands them over one at a time. On the
-//!   ESP32-S3 the controller reports an aborted frame as transmitted whether or not it went, so it
-//!   is reported [`Abort::Unconfirmed`]; the FD controller says, so there it is
-//!   [`Abort::Confirmed`], or [`Outcome::Sent`] if it went.
+//!   ESP32-S3 the controller reports an aborted frame as transmitted whether or not it went: it is
+//!   reported [`Abort::Confirmed`] if the controller was seen to withdraw it before it started
+//!   (it alone outstanding), and otherwise [`Abort::Unconfirmed`], as it may have gone. The FD
+//!   controller says, so there it is [`Abort::Confirmed`], or [`Outcome::Sent`] if it went.
 //! - **Room for every report:** the receive queue keeps room for the report of every frame
 //!   outstanding, so none is lost: a frame received is dropped and counted rather than take it,
 //!   and a frame is refused ([`TryTransmitError::Full`]) rather than handed over without it. A
@@ -87,12 +88,14 @@ impl ChannelFrame for can_hal::Frame {
 /// error state whose marker found no room.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
-/// A frame handed over and not yet reported: its id, its transmit slot, and whether its sender has
-/// asked for it back.
+/// A frame handed over and not yet reported: its id, its transmit slot, whether its sender has
+/// asked for it back, and whether the controller was seen to withdraw it before it started
+/// ([`Twai::abort`]).
 struct Outstanding {
     id: TransmitId,
     slot: usize,
     withdrawn: bool,
+    before_start: bool,
 }
 
 /// The controller as a confirmed channel of can-hal's frames `F` ([`ConfirmedTransmit`] and
@@ -109,6 +112,9 @@ pub struct ConfirmedChannel<F: ChannelFrame = CanFrame> {
     outstanding: VecDeque<Outstanding>,
     /// The error state last reported.
     state: BusState,
+    /// Frames the driver counted sent that were withdrawn before they started (an ESP32-S3's
+    /// abort), left out of the statistics.
+    aborted_counted_sent: u64,
     frames: PhantomData<fn(F) -> F>,
 }
 
@@ -148,6 +154,7 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
             next_id: 0,
             outstanding: VecDeque::with_capacity(capacity),
             state: BusState::ErrorActive,
+            aborted_counted_sent: 0,
             frames: PhantomData,
         }
     }
@@ -198,7 +205,11 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
             log::warn!("the controller finished a frame before one handed over ahead of it");
         }
         let outcome = if self.outstanding[index].withdrawn {
-            if ok {
+            if ok && self.outstanding[index].before_start {
+                // An ESP32-S3's word of success for an abort that took.
+                self.aborted_counted_sent += 1;
+                Outcome::Aborted(Abort::Confirmed)
+            } else if ok {
                 aborted_but_finished(Duration::from_micros(at_us))
             } else {
                 self.twai.release(slot);
@@ -231,7 +242,8 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
 #[cfg(not(esp_idf_soc_twai_fd_supported))]
 fn aborted_but_finished(_at: Duration) -> Outcome<Duration> {
     // The ESP32-S3's controller sets its transmission-complete bit on an abort whether or not the
-    // frame went, and the driver takes success from that bit.
+    // frame went, and the driver takes success from that bit; this one wasn't seen withdrawn before
+    // it started, so it may have gone.
     Outcome::Aborted(Abort::Unconfirmed)
 }
 
@@ -281,19 +293,26 @@ impl<F: ChannelFrame> ConfirmedTransmit<F> for ConfirmedChannel<F> {
         }
         let id = TransmitId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1);
-        self.outstanding.push_back(Outstanding { id, slot, withdrawn: false });
+        self.outstanding.push_back(Outstanding {
+            id,
+            slot,
+            withdrawn: false,
+            before_start: false,
+        });
         Ok(id)
     }
 
     /// Withdraws transmission `id` if it is the oldest outstanding, the one the controller has, and
     /// hasn't started. Others are accepted, but go: the driver can't take back what it has queued.
     fn abort(&mut self, id: TransmitId) -> Result<(), AbortError<EspError>> {
+        // With others behind it, the frame in the controller's buffer may be the next one.
+        let alone = self.outstanding.len() == 1;
         if let Some(oldest) = self.outstanding.front_mut()
             && oldest.id == id
             && !oldest.withdrawn
         {
             oldest.withdrawn = true;
-            self.twai.abort();
+            oldest.before_start = self.twai.abort() && alone;
         }
         Ok(())
     }
@@ -384,7 +403,7 @@ impl<F: ChannelFrame> Statistics for ConfirmedChannel<F> {
         let status = self.twai.status();
         let mut statistics = BusStatistics::default();
         statistics.rx_frames = Some(status.rx_frames);
-        statistics.tx_frames = Some(status.tx_sent);
+        statistics.tx_frames = Some(status.tx_sent.saturating_sub(self.aborted_counted_sent));
         statistics.rx_dropped = Some(status.dropped);
         statistics.rx_overruns = Some(status.overruns);
         statistics.arbitration_lost = Some(status.arbitration_lost);
