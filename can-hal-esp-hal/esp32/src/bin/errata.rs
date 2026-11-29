@@ -44,7 +44,6 @@ fn on_twai() {
 #[esp_hal::main]
 fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
-    can_hal_esp_hal_esp32::grove_power(peripherals.I2C0, peripherals.GPIO21, peripherals.GPIO22).expect("the Core2's PMU answers");
     // SAFETY: nothing else uses the transceiver's pins.
     let (rx, tx) = unsafe { bus_pins() };
     let config = TwaiConfiguration::new(peripherals.TWAI0, rx, tx, BAUD_250K, TwaiMode::ListenOnly);
