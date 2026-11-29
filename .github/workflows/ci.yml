@@ -47,7 +47,7 @@ jobs:
       - run: cargo build -p disco-f072b --target thumbv6m-none-eabi
 
   # The ESP32-C5's backend over esp-hal's main branch, with Rust 1.100. The
-  # S3's needs the esp toolchain for Xtensa and is checked locally only.
+  # Xtensa chips' are the `xtensa` job's.
   esp32c5:
     runs-on: ubuntu-latest
     steps:
@@ -71,6 +71,55 @@ jobs:
         working-directory: can-hal-esp-hal/esp32c6
         run: rustup toolchain install
       - run: can-hal-esp-hal/check.sh esp32c6
+
+  # The ESP32 and ESP32-S3 (Xtensa): the esp toolchain, held at 1.97.0.0 as
+  # 1.98.1.0 and later miscompile for Xtensa (espressif/llvm-project#139; #16).
+  # Rust 1.100's rustfmt checks the ESP32's programs, as check.sh does locally.
+  xtensa:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Access to private dependencies
+        if: ${{ env.DEPS_TOKEN != '' }}
+        run: git config --global url."https://x-access-token:${DEPS_TOKEN}@github.com/aeolionics-rs/".insteadOf "https://github.com/aeolionics-rs/"
+      - uses: esp-rs/xtensa-toolchain@v1.7.0
+        with:
+          version: 1.97.0.0
+          buildtargets: esp32,esp32s3
+      - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+      - run: can-hal-esp-hal/check.sh esp32 esp32s3
+
+  # can-hal-esp-idf on ESP-IDF v6.1.1 (std), linted for the ESP32-S3 and the
+  # ESP32-S31, both with the esp toolchain. esp-idf-sys downloads ESP-IDF and
+  # its tools into ~/.espressif and builds it, so both are cached.
+  esp-idf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Access to private dependencies
+        if: ${{ env.DEPS_TOKEN != '' }}
+        run: git config --global url."https://x-access-token:${DEPS_TOKEN}@github.com/aeolionics-rs/".insteadOf "https://github.com/aeolionics-rs/"
+      - uses: esp-rs/xtensa-toolchain@v1.7.0
+        with:
+          version: 1.97.0.0
+          buildtargets: esp32s3
+          ldproxy: true
+      - uses: actions/cache@v4
+        with:
+          path: ~/.espressif
+          key: esp-idf-v6.1.1-${{ runner.os }}
+      - uses: actions/cache@v4
+        with:
+          path: can-hal-esp-idf/target
+          key: can-hal-esp-idf-target-${{ runner.os }}-${{ hashFiles('can-hal-esp-idf/Cargo.lock', 'can-hal-esp-idf/sdkconfig.defaults') }}
+          restore-keys: can-hal-esp-idf-target-${{ runner.os }}-
+      - name: ESP32-S3
+        working-directory: can-hal-esp-idf
+        run: cargo clippy --release --all-targets -- -D warnings
+      - name: ESP32-S31
+        working-directory: can-hal-esp-idf
+        run: cargo clippy --release --all-targets --config boards/s31-coreboard/config.toml -- -D warnings
 
   checks:
     runs-on: ubuntu-latest
