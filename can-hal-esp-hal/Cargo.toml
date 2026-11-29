@@ -10,9 +10,14 @@ publish = false
 [workspace]
 
 [features]
-# One chip, which picks the backend: the TWAI on the S3, CAN FD on the C5.
-esp32s3 = ["esp-hal/esp32s3"]
-esp32c5 = ["esp-hal/esp32c5"]
+# One chip, which picks its controller's backend: the classic TWAI on the S3
+# and C6, CAN FD on the C5.
+esp32s3 = ["twai", "esp-hal/esp32s3"]
+esp32c6 = ["twai", "esp-hal/esp32c6"]
+esp32c5 = ["canfd", "esp-hal/esp32c5"]
+# The backends, set by the chip features: not for use alone.
+twai = []
+canfd = []
 
 [dependencies]
 # What CAN drivers share: transmit ordering, the event queue, Clock, Counts.
@@ -24,7 +29,7 @@ critical-section = "1.2.0"
 enumset = "1.1"
 # esp-hal 1.2's TWAI driver is non-blocking through nb.
 nb = "1.1"
-# 1.2 from crates.io for the S3; the C5's workspace patches in esp-hal's main
+# 1.2 from crates.io for the S3 and C6; the C5's workspace patches in esp-hal's main
 # branch, the only place its `canfd` driver is yet. Both drivers are unstable.
 esp-hal = { version = "1.2", features = ["unstable"] }
 

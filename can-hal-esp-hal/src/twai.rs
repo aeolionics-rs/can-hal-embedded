@@ -2,12 +2,14 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The ESP32-S3's TWAI controller (classic CAN) as a can-hal channel with
-//! confirmed transmission, over esp-hal 1.2's `twai` driver.
+//! The classic TWAI controller (CAN 2.0; the ESP32-S3's, and the ESP32-C6's
+//! two) as a can-hal channel with confirmed transmission, over esp-hal 1.2's
+//! `twai` driver.
 //!
 //! The application builds esp-hal's [`TwaiConfiguration`] (bit rate, mode,
-//! pins, acceptance filter), and hands it to [`Can::new`] with a [`State`]
-//! and an interrupt handler that calls [`State::on_interrupt`]:
+//! pins, acceptance filter), and hands it to [`Can::new`] with the
+//! [`Controller`] it was built for, a [`State`] and an interrupt handler that
+//! calls [`State::on_interrupt`]:
 //!
 //! ```ignore
 //! static STATE: State<MyClock, 32> = State::new();
@@ -18,7 +20,7 @@
 //! }
 //!
 //! let config = TwaiConfiguration::new(peripherals.TWAI0, rx, tx, BaudRate::B250K, TwaiMode::Normal);
-//! let mut can = Can::new(config, &STATE, on_twai, Options::default())?;
+//! let mut can = Can::new(config, Controller::Twai0, &STATE, on_twai, Options::default())?;
 //! ```
 //!
 //! # What esp-hal leaves out
@@ -27,8 +29,10 @@
 //! controller's interrupts to itself (`listen` is on a private trait), and
 //! doesn't say whether a transmission succeeded or abort one. The channel
 //! reaches those through the register block esp-hal exposes
-//! (`peripherals::TWAI0::regs()`): it enables the interrupts, reads and so
-//! clears their status, reads the transmission-complete bit, and aborts.
+//! (`peripherals::TWAI0::regs()`, and `TWAI1`'s): it enables the interrupts,
+//! reads and so clears their status, reads the transmission-complete bit, and
+//! aborts. esp-hal's driver doesn't say which controller it drives, so the
+//! channel is told ([`Controller`]).
 //!
 //! # Limits
 //!
@@ -51,6 +55,8 @@ use critical_section::Mutex;
 use esp_hal::Blocking;
 use esp_hal::interrupt::InterruptHandler;
 use esp_hal::peripherals::TWAI0;
+#[cfg(feature = "esp32c6")]
+use esp_hal::peripherals::TWAI1;
 use esp_hal::twai::{self as hal, EspTwaiError, EspTwaiFrame, ExtendedId, Id, StandardId, Twai, TwaiConfiguration};
 
 use crate::Clock;
@@ -65,8 +71,44 @@ const SLOT: u8 = 0;
 /// An error counter at or above this is error passive.
 const ERROR_PASSIVE: u8 = 128;
 
+/// Bits of the status register: the transmit buffer free, the last
+/// transmission complete, and the controller transmitting (arbitration
+/// included). Every classic TWAI has the SJA1000's layout, though the chips'
+/// PACs name the fields differently, so they are read by bit.
+const STATUS_TX_BUFFER_FREE: u32 = 1 << 2;
+const STATUS_TX_COMPLETE: u32 = 1 << 3;
+const STATUS_TRANSMITTING: u32 = 1 << 5;
+/// The command register's clear-data-overrun bit, likewise.
+const COMMAND_CLEAR_OVERRUN: u32 = 1 << 3;
+
 /// esp-hal's driver, as the channel holds it.
 pub type Driver = Twai<'static, Blocking>;
+
+/// Which of the chip's TWAI controllers a channel drives: the one its
+/// [`TwaiConfiguration`] was built with (`peripherals.TWAI0` for
+/// [`Twai0`](Self::Twai0)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Controller {
+    /// The first, and on the ESP32-S3 the only one.
+    Twai0,
+    /// The ESP32-C6's second.
+    #[cfg(feature = "esp32c6")]
+    Twai1,
+}
+
+/// The registers of a [`Controller`], for what esp-hal's driver keeps to
+/// itself. A macro, as esp-hal's register block type is its PAC's, which it
+/// doesn't export: each arm gives the same type, so it needn't be named.
+macro_rules! regs {
+    ($controller:expr) => {
+        match $controller {
+            Controller::Twai0 => TWAI0::regs(),
+            #[cfg(feature = "esp32c6")]
+            Controller::Twai1 => TWAI1::regs(),
+        }
+    };
+}
 
 /// The errors of this backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +163,8 @@ pub struct State<C: Clock, const N: usize> {
 
 struct Inner<T, const N: usize> {
     twai: Option<Driver>,
+    /// The controller it drives, once it has one.
+    controller: Controller,
     shared: Shared<CanFrame, T, N, SLOTS>,
     options: Options,
 }
@@ -137,6 +181,7 @@ impl<C: Clock, const N: usize> State<C, N> {
         Self {
             inner: Mutex::new(RefCell::new(Inner {
                 twai: None,
+                controller: Controller::Twai0,
                 shared: Shared::new(),
                 options: Options { self_reception: false },
             })),
@@ -164,14 +209,14 @@ impl<C: Clock, const N: usize> Default for State<C, N> {
 
 /// Turns the controller's interrupts off and clears any pending. Its enables
 /// survive a chip reset, so a program before this one may have left them on.
-fn quiet_interrupts() {
-    enable_interrupts(false);
-    let _ = TWAI0::regs().int_raw().read();
+fn quiet_interrupts(controller: Controller) {
+    enable_interrupts(controller, false);
+    let _ = regs!(controller).int_raw().read();
 }
 
 /// Enables the interrupts the channel handles, or none.
-fn enable_interrupts(on: bool) {
-    TWAI0::regs().int_ena().write(|w| {
+fn enable_interrupts(controller: Controller, on: bool) {
+    regs!(controller).int_ena().write(|w| {
         w.rx_int_ena().bit(on);
         w.tx_int_ena().bit(on);
         w.err_warn_int_ena().bit(on);
@@ -188,12 +233,12 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         let Some(twai) = self.twai.as_mut() else {
             // Not ours yet, or no longer: an interrupt left unread would fire
             // again at once, for ever.
-            quiet_interrupts();
+            quiet_interrupts(self.controller);
             return;
         };
         let shared = &mut self.shared;
         // The registers, for what esp-hal's blocking driver keeps to itself.
-        let r = TWAI0::regs();
+        let r = regs!(self.controller);
         // Reading the interrupt register clears it, all but the receive
         // interrupt, which lasts while the FIFO holds a frame.
         let int = r.int_raw().read();
@@ -214,7 +259,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             if let Some(abort) = shared.withdrawn.take() {
                 shared.finish_withdrawn(SLOT, abort);
             } else {
-                let sent = r.status().read().tx_complete().bit_is_set();
+                let sent = r.status().read().bits() & STATUS_TX_COMPLETE != 0;
                 let _ = shared.outstanding.finish(SLOT, sent.then(|| now.clone()));
             }
         }
@@ -227,7 +272,9 @@ impl<T: Clone, const N: usize> Inner<T, N> {
                 Err(nb::Error::Other(EspTwaiError::EmbeddedHAL(hal::ErrorKind::Overrun))) => {
                     shared.overrun();
                     twai.clear_receive_fifo();
-                    r.cmd().write(|w| w.clr_overrun().set_bit());
+                    // SAFETY: the command register is write-only, each bit a
+                    // command: this one clears the overrun and nothing else.
+                    r.cmd().write(|w| unsafe { w.bits(COMMAND_CLEAR_OVERRUN) });
                     break;
                 }
                 Err(_) => break,
@@ -286,31 +333,35 @@ fn decode(frame: &EspTwaiFrame) -> Option<CanFrame> {
 /// A TWAI channel with confirmed transmission.
 pub struct Can<C: Clock + 'static, const N: usize> {
     state: &'static State<C, N>,
+    controller: Controller,
 }
 
 impl<C: Clock, const N: usize> Can<C, N> {
     /// Starts the controller and binds it to `state`, with `handler` (which
-    /// calls [`State::on_interrupt`]) as its interrupt handler.
+    /// calls [`State::on_interrupt`]) as its interrupt handler. `controller`
+    /// is the one `config` was built with: esp-hal's driver doesn't say, and
+    /// the channel reads and writes its registers.
     ///
     /// # Errors
     ///
     /// [`Error::StateInUse`] if `state` already serves a channel.
-    pub fn new(mut config: TwaiConfiguration<'static, Blocking>, state: &'static State<C, N>, handler: InterruptHandler, options: Options) -> Result<Self, Error> {
+    pub fn new(mut config: TwaiConfiguration<'static, Blocking>, controller: Controller, state: &'static State<C, N>, handler: InterruptHandler, options: Options) -> Result<Self, Error> {
         if state.with(|inner| inner.twai.is_some()) {
             return Err(Error::StateInUse);
         }
-        quiet_interrupts();
+        quiet_interrupts(controller);
         config.set_interrupt_handler(handler);
         let twai = config.start();
         let now = C::now();
         state.with(|inner| {
             inner.twai = Some(twai);
+            inner.controller = controller;
             inner.options = options;
-            enable_interrupts(true);
+            enable_interrupts(controller, true);
             // Frames received before the interrupts were on raise none.
             inner.handle(&now);
         });
-        Ok(Self { state })
+        Ok(Self { state, controller })
     }
 
     /// Stops listening and gives back esp-hal's driver, still on the bus.
@@ -322,7 +373,7 @@ impl<C: Clock, const N: usize> Can<C, N> {
     #[must_use]
     pub fn release(self) -> Driver {
         self.state.with(|inner| {
-            enable_interrupts(false);
+            enable_interrupts(inner.controller, false);
             inner.shared = Shared::new();
             inner.twai.take().expect("the channel holds the driver")
         })
@@ -377,19 +428,20 @@ impl<C: Clock, const N: usize> ConfirmedTransmit<CanFrame> for Can<C, N> {
     /// [`Abort::Unconfirmed`](can_hal::Abort::Unconfirmed): it may yet win
     /// arbitration and go, or lose it and be dropped.
     fn abort(&mut self, id: TransmitId) -> Result<(), AbortError<Error>> {
+        let controller = self.controller;
         self.with(|_, shared, _| {
             if shared.outstanding.request_abort(id).is_none() {
                 return;
             }
-            let r = TWAI0::regs();
-            let before = r.status().read();
+            let r = regs!(controller);
+            let before = r.status().read().bits();
             // Finished already: its interrupt says how.
-            if before.tx_buf_st().bit_is_set() {
+            if before & STATUS_TX_BUFFER_FREE != 0 {
                 return;
             }
             r.cmd().write(|w| w.abort_tx().set_bit());
-            let after = r.status().read();
-            let withdrawn = !before.tx_st().bit_is_set() && after.tx_buf_st().bit_is_set();
+            let after = r.status().read().bits();
+            let withdrawn = before & STATUS_TRANSMITTING == 0 && after & STATUS_TX_BUFFER_FREE != 0;
             shared.withdrawn = Some(if withdrawn { Abort::Confirmed } else { Abort::Unconfirmed });
         });
         Ok(())

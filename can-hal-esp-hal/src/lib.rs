@@ -5,11 +5,15 @@
 //! [can-hal](can_hal) backends for the ESP32's CAN controllers, `no_std`,
 //! over esp-hal's drivers (both unstable, so esp-hal's `unstable` feature):
 //!
-//! - [`twai`] (feature `esp32s3`): the classic TWAI controller of the
-//!   ESP32-S3, over esp-hal 1.2's `twai` driver.
+//! - [`twai`] (features `esp32s3`, `esp32c6`): the classic TWAI controller
+//!   (an SJA1000-like core), over esp-hal 1.2's `twai` driver.
 //! - [`canfd`] (feature `esp32c5`): the CAN FD controller (a CTU CAN FD core)
 //!   of the ESP32-C5, over esp-hal's `canfd` driver, on its main branch only
 //!   so far.
+//!
+//! A chip's feature picks its controller's backend (`twai` or `canfd`, set by
+//! the chip features, not for use alone); a chip with the same controller is
+//! one more feature once it has been run.
 //!
 //! Each channel confirms its transmissions: it implements can-hal's
 //! [`ConfirmedTransmit`](can_hal::ConfirmedTransmit) and
@@ -28,18 +32,18 @@
 
 #![no_std]
 
-#[cfg(not(any(feature = "esp32s3", feature = "esp32c5")))]
-compile_error!("enable one chip feature: esp32s3 or esp32c5");
+#[cfg(not(any(feature = "esp32s3", feature = "esp32c5", feature = "esp32c6")))]
+compile_error!("enable one chip feature: esp32s3, esp32c5 or esp32c6");
 
-#[cfg(all(feature = "esp32s3", feature = "esp32c5"))]
-compile_error!("enable one chip feature only: esp32s3 or esp32c5");
+#[cfg(any(all(feature = "esp32s3", feature = "esp32c5"), all(feature = "esp32s3", feature = "esp32c6"), all(feature = "esp32c5", feature = "esp32c6")))]
+compile_error!("enable one chip feature only: esp32s3, esp32c5 or esp32c6");
 
 mod shared;
 
-#[cfg(feature = "esp32c5")]
+#[cfg(feature = "canfd")]
 pub mod canfd;
 
-#[cfg(feature = "esp32s3")]
+#[cfg(feature = "twai")]
 pub mod twai;
 
 pub use can_common::Clock;

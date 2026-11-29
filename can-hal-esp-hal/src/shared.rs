@@ -26,9 +26,9 @@ pub(crate) struct Shared<F, T, const N: usize, const SLOTS: usize> {
     pub(crate) bus_state: BusState,
     pub(crate) counts: Counts,
     pub(crate) arbitration_lost: u32,
-    /// The S3's TWAI only: the frame in its one buffer was asked back, and whether the controller
+    /// The classic TWAI only: the frame in its one buffer was asked back, and whether the controller
     /// was seen to withdraw it before it started ([`twai`](crate::twai)'s `abort`).
-    #[cfg(feature = "esp32s3")]
+    #[cfg(feature = "twai")]
     pub(crate) withdrawn: Option<Abort>,
     /// A transmission aborted that may have gone, reported [`Abort::Unconfirmed`].
     unconfirmed: Option<TransmitId>,
@@ -51,7 +51,7 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
             bus_state: BusState::ErrorActive,
             counts: Counts::new(),
             arbitration_lost: 0,
-            #[cfg(feature = "esp32s3")]
+            #[cfg(feature = "twai")]
             withdrawn: None,
             unconfirmed: None,
         }
@@ -59,7 +59,7 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
 
     /// The frame in `slot`, asked back, has finished: aborted, for sure if `abort` says so, or
     /// perhaps sent.
-    #[cfg(feature = "esp32s3")]
+    #[cfg(feature = "twai")]
     pub(crate) fn finish_withdrawn(&mut self, slot: u8, abort: Abort) {
         if let Some(finished) = self.outstanding.finish(slot, None)
             && abort == Abort::Unconfirmed

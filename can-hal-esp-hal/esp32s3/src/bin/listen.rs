@@ -19,7 +19,7 @@
 use core::time::Duration;
 
 use can_hal::{BusStatus, CanFrame, CanId, Event, ReceiveEvents, Statistics};
-use can_hal_esp_hal::twai::{Can, Options, State};
+use can_hal_esp_hal::twai::{Can, Controller, Options, State};
 use can_hal_esp_hal_s3::{BAUD_250K, EspClock};
 use esp_backtrace as _;
 use esp_hal::time::Instant;
@@ -90,7 +90,7 @@ fn print_frame(frame: &CanFrame) {
 fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
     let config = TwaiConfiguration::new(peripherals.TWAI0, peripherals.GPIO6, peripherals.GPIO5, BAUD_250K, TwaiMode::ListenOnly);
-    let mut can = Can::new(config, &STATE, on_twai, Options::default()).expect("the channel starts");
+    let mut can = Can::new(config, Controller::Twai0, &STATE, on_twai, Options::default()).expect("the channel starts");
     println!("can-hal-esp-hal listen-only, ESP32-S3 TWAI: 250 kbit/s, sample point 87.5%, TX GPIO5, RX GPIO6");
 
     let mut seen = Seen::new();
