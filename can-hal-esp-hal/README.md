@@ -47,7 +47,8 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
   Standard identifiers only (from 0x7A0).
 - `check.sh [esp32|esp32s3|esp32c5|esp32c6]`: lints the library for each chip
   named (all of them by default), then lints and builds that chip's programs.
-  CI runs it for the C5 and the C6.
+  CI runs it for all four: the C5 and C6 with Rust 1.100, the ESP32 and S3
+  with the esp toolchain (1.97.0.0).
 
 ### Why two esp-hals
 
