@@ -60,6 +60,18 @@ jobs:
         run: rustup toolchain install
       - run: can-hal-esp-hal/check.sh esp32c5
 
+  esp32c6:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Access to private dependencies
+        if: ${{ env.DEPS_TOKEN != '' }}
+        run: git config --global url."https://x-access-token:${DEPS_TOKEN}@github.com/aeolionics-rs/".insteadOf "https://github.com/aeolionics-rs/"
+      - name: Rust 1.100 for the C6
+        working-directory: can-hal-esp-hal/esp32c6
+        run: rustup toolchain install
+      - run: can-hal-esp-hal/check.sh esp32c6
+
   checks:
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026-2026. Aeolionics, LLC
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# The C6 is RISC-V: stable Rust, as the C5's workspace.
+[toolchain]
+channel = "1.100.0"
+targets = ["riscv32imac-unknown-none-elf"]
+components = ["clippy", "rustfmt"]

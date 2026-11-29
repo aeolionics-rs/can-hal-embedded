@@ -26,7 +26,7 @@
 use core::time::Duration;
 
 use can_hal::{Abort, CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents};
-use can_hal_esp_hal::twai::{Can, Options, State};
+use can_hal_esp_hal::twai::{Can, Controller, Options, State};
 use can_hal_esp_hal_s3::{BAUD_250K, EspClock};
 use esp_backtrace as _;
 use esp_hal::peripherals::TWAI0;
@@ -67,7 +67,7 @@ fn wait_until(deadline: Instant, mut done: impl FnMut() -> bool) {
 fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
     let config = TwaiConfiguration::new(peripherals.TWAI0, peripherals.GPIO6, peripherals.GPIO5, BAUD_250K, TwaiMode::Normal);
-    let mut can = Can::new(config, &STATE, on_twai, Options::default()).expect("the channel starts");
+    let mut can = Can::new(config, Controller::Twai0, &STATE, on_twai, Options::default()).expect("the channel starts");
     println!("can-hal-esp-hal abort, ESP32-S3 TWAI: normal mode, 250 kbit/s, ids {BASE_ID:08X} + A0/B0/C0");
     // Per case, how many of each report.
     let mut seen = [[0u32; REPORTS.len()]; 3];

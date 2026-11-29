@@ -8,6 +8,7 @@ of our own. Young: see Known gaps below.
 | Chip | Controller | esp-hal driver | esp-hal | Toolchain |
 |---|---|---|---|---|
 | ESP32-S3 | TWAI (classic CAN, SJA1000-like) | `twai` (unstable) | 1.2.3, crates.io | esp 1.97.0.0 |
+| ESP32-C6 | TWAI, two of them | `twai` (unstable) | 1.2.3, crates.io | Rust 1.100.0 |
 | ESP32-C5 | CAN FD (CTU CAN FD core) | `canfd` (unstable) | main, pinned | Rust 1.100.0 |
 
 Each channel confirms its transmissions: it implements our fork's
@@ -19,21 +20,29 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
 
 ## Layout
 
-- `src/`: the library. One chip feature, `esp32s3` or `esp32c5`, picks
-  the backend: `twai.rs` or `canfd.rs`, with `shared.rs` between them.
-- `esp32s3/`, `esp32c5/`: one workspace per chip, each with a self-test binary
+- `src/`: the library. One chip feature, `esp32s3`, `esp32c6` or `esp32c5`,
+  picks its controller's backend (features `twai` and `canfd`, set by the chip
+  features): `twai.rs` or `canfd.rs`, with `shared.rs` between them. Another
+  chip with the classic TWAI is one more chip feature, once it has been run.
+- `esp32s3/`, `esp32c6/`, `esp32c5/`: one workspace per chip, each with a self-test binary
   that needs no bus and no transceiver: TX and RX on one pin (GPIO4, its
   halves taken with `split`) make a bus of one node, in self-test mode (S3, with self reception) or loopback
   self-test (C5).
+- `esp32c6/`: programs for an M5Stack NanoC6 with a CAN unit on its Grove
+  port (TX GPIO2, RX GPIO1; `ESP_TWAI_TX`, `ESP_TWAI_RX` at build time
+  otherwise): `selftest` runs both controllers at once, each on a pin of its
+  own (GPIO5, GPIO6); `listen` and `abort` (the S3's) on the bus with
+  controller `ESP_TWAI_CONTROLLER` (0 by default); `both` puts one controller
+  on the bus and self-tests the other, to show they stay apart.
 - `esp32c5/src/bin/listen.rs`: listen-only on a classic bus at 250 kbit/s
   (87.5% sample point) through a transceiver, TX GPIO25 held recessive, RX
   GPIO26; prints the first frames, then a summary every five seconds.
 - `esp32c5/src/bin/send.rs`: normal mode on that bus: per round, more
   frames than the buffers hold, the last taken aborted, the reports printed.
   Standard identifiers only (from 0x7A0).
-- `check.sh [esp32s3|esp32c5]`: lints the library for each chip named (both
-  by default), then lints and builds that chip's programs. CI runs it for the
-  C5.
+- `check.sh [esp32s3|esp32c5|esp32c6]`: lints the library for each chip
+  named (all three by default), then lints and builds that chip's programs.
+  CI runs it for the C5 and the C6.
 
 ### Why two esp-hals
 
@@ -63,9 +72,10 @@ fn on_can() {
 let can = CanFd::new(peripherals.TWAI0, Config::default())?.with_rx(rx).with_tx(tx);
 let mut can = canfd::Can::new(can, &STATE, on_can)?;
 
-// S3: esp-hal's configuration (bit rate, mode, pins, filter), then the channel.
+// S3 and C6: esp-hal's configuration (bit rate, mode, pins, filter), then the
+// channel, told which controller the configuration was built for.
 let config = TwaiConfiguration::new(peripherals.TWAI0, rx, tx, BaudRate::B250K, TwaiMode::Normal);
-let mut can = twai::Can::new(config, &STATE, on_can, Options::default())?;
+let mut can = twai::Can::new(config, twai::Controller::Twai0, &STATE, on_can, Options::default())?;
 ```
 
 `MyClock` implements can-common's `Clock`; the self-tests use esp-hal's
@@ -96,12 +106,24 @@ priorities, and `listen` / `interrupts` / `clear_interrupts`.
   got 1 of its 20 frames out. With no limit, all 20, after 95 lost
   arbitrations.
 
-**S3, TWAI.** esp-hal 1.2.3's blocking `twai` sends and receives frames, but
-keeps the interrupts to itself (`listen` is on a private trait) and doesn't
-report whether a transmission succeeded, nor abort one. The backend reaches
-those through `esp_hal::peripherals::TWAI0::regs()`, public under `unstable`:
-it enables the interrupts and reads (so clears) their status, reads the
-transmission-complete bit, and aborts.
+**S3 and C6, TWAI.** esp-hal 1.2.3's blocking `twai` sends and receives
+frames, but keeps the interrupts to itself (`listen` is on a private trait)
+and doesn't report whether a transmission succeeded, nor abort one. The
+backend reaches those through the controller's registers
+(`esp_hal::peripherals::TWAI0::regs()`, and `TWAI1`'s on the C6, public under
+`unstable`): it enables the interrupts and reads (so clears) their status,
+reads the transmit status, and aborts. esp-hal's driver doesn't say which
+controller it drives, so `Can::new` is told (`Controller`). The status and
+command bits are read by position, as every classic TWAI has the SJA1000's
+layout while the chips' PACs name the fields differently.
+
+- **Aborts.** The controller marks the transmission complete on an abort
+  whether or not the frame went, so a frame asked back is reported
+  `Aborted(Confirmed)` only if the controller wasn't transmitting just before
+  the abort and its buffer was free just after; otherwise
+  `Aborted(Unconfirmed)`: it may yet win arbitration and go, or lose it and
+  be dropped. On a busy bus, captured by another node, none of the frames
+  reported `Confirmed` went, on the S3 and on both of the C6's controllers.
 
 - One transmit buffer, so a capacity of one.
 - A 64-byte receive FIFO, a handful of frames: the handler must run promptly.
@@ -133,10 +155,21 @@ transmission-complete bit, and aborts.
   all correct; it reads error passive throughout, as esp-hal holds the
   receive counter at 128 in listen-only mode. `send` in normal mode: of each
   burst of three, one taken and two refused `Full`; the abort came too late
-  on an idle bus and the frame was reported `Sent`; then five frames handed
+  on an idle bus and the frame went (reported `Sent` then; since the abort
+  measurements, `Aborted(Unconfirmed)`); then five frames handed
   over one at a time as each report freed the buffer, all `Sent` in order.
   Another node's capture showed the frames in that order every round and
   never those refused. No errors.
+- **The C6 on hardware:** an M5Stack NanoC6 (ESP32-C6 rev v0.1) with a
+  CA-IS3050G CAN unit on its Grove port, on the same bus, 2026-11-29.
+  `selftest` ran both controllers at once, each hearing its own frames only.
+  `listen` heard another node's frames, all of them. `abort`, under another
+  node's flood of higher-priority frames, on each controller: of 100 frames
+  aborted before they started, none went (99 and 100 reported
+  `Aborted(Confirmed)`, the rest `Unconfirmed`); every frame not aborted was
+  sent and reported `Sent`. `both`, each controller on the bus in turn with the
+  other self-testing: 350 frames each, all reported sent, and neither heard
+  the other's frames.
 - **Found on the S3:** the TWAI's interrupt enables survive a chip reset. An
   interrupt left on by the program before fired as soon as the handler was
   bound, before the channel held the driver, and the handler, finding no

@@ -15,7 +15,7 @@
 use core::time::Duration;
 
 use can_hal::{CanFrame, CanId, ConfirmedTransmit, ReceiveEvents, Statistics};
-use can_hal_esp_hal::twai::{Can, Options, State};
+use can_hal_esp_hal::twai::{Can, Controller, Options, State};
 use can_hal_esp_hal_s3::EspClock;
 use esp_backtrace as _;
 use esp_hal::twai::{BaudRate, TwaiConfiguration, TwaiMode};
@@ -37,7 +37,7 @@ fn main() -> ! {
     // each, the controller.
     let (rx, tx) = unsafe { peripherals.GPIO4.split() };
     let config = TwaiConfiguration::new_no_transceiver(peripherals.TWAI0, rx, tx, BaudRate::B500K, TwaiMode::SelfTest);
-    let mut can = Can::new(config, &STATE, on_twai, Options::default().with_self_reception(true)).expect("the channel starts");
+    let mut can = Can::new(config, Controller::Twai0, &STATE, on_twai, Options::default().with_self_reception(true)).expect("the channel starts");
     println!("can-hal-esp-hal self-test, ESP32-S3 TWAI, capacity {}", can.capacity());
 
     let id = CanId::new_standard(0x123).expect("a standard id");

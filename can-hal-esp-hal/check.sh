@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Checks the library and its programs for each chip named, or for both with no
+# Checks the library and its programs for each chip named, or for all three with no
 # arguments: `check.sh`, `check.sh esp32c5`.
 #
 # For a chip it lints the library (clippy lints only a workspace's own
@@ -40,12 +40,21 @@ esp32c5() {
     (cd esp32s3 && cargo +1.100.0 fmt --check)
 }
 
-[ $# -gt 0 ] || set -- esp32s3 esp32c5
+esp32c6() {
+    echo "== can-hal-esp-hal, ESP32-C6 (Rust 1.100, esp-hal 1.2)"
+    rm -f Cargo.lock
+    cargo +1.100.0 clippy --target riscv32imac-unknown-none-elf --features esp32c6 --target-dir target/lint-esp32c6 -- -D warnings
+
+    echo "== programs, ESP32-C6"
+    (cd esp32c6 && cargo fmt --check && cargo clippy --release -- -D warnings && cargo build --release)
+}
+
+[ $# -gt 0 ] || set -- esp32s3 esp32c5 esp32c6
 for chip in "$@"; do
     case "$chip" in
-        esp32s3 | esp32c5) "$chip" ;;
+        esp32s3 | esp32c5 | esp32c6) "$chip" ;;
         *)
-            echo "unknown chip: $chip (esp32s3 or esp32c5)" >&2
+            echo "unknown chip: $chip (esp32s3, esp32c5 or esp32c6)" >&2
             exit 2
             ;;
     esac
