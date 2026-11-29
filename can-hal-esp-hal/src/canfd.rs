@@ -55,7 +55,8 @@ use core::future::poll_fn;
 use core::task::{Poll, Waker};
 use core::time::Duration;
 
-use can_hal::{AbortError, BusState, BusStatistics, BusStatus, CanFdFrame, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, Frame, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
+use can_common::ordering::Cause;
+use can_hal::{AbortError, BusErrorKind, BusState, BusStatistics, BusStatus, CanFdFrame, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, Frame, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
 use critical_section::Mutex;
 use esp_hal::Blocking;
 use esp_hal::canfd::{self as hal, CanFd, CanFdInterrupt, ErrorState, ExtendedId, Id, MAX_TX_PRIORITY, MaskFilter, MaskFilterConfig, StandardId, TxBufferState};
@@ -70,7 +71,26 @@ const SLOTS: usize = 8;
 
 /// The interrupts the channel handles.
 fn interrupts() -> enumset::EnumSet<CanFdInterrupt> {
-    CanFdInterrupt::RxFrame | CanFdInterrupt::TxDone | CanFdInterrupt::FaultStateChanged | CanFdInterrupt::DataOverrun | CanFdInterrupt::BusError | CanFdInterrupt::ArbitrationLost
+    CanFdInterrupt::RxFrame | CanFdInterrupt::TxDone | CanFdInterrupt::FaultStateChanged | CanFdInterrupt::ErrorWarning | CanFdInterrupt::DataOverrun | CanFdInterrupt::BusError | CanFdInterrupt::ArbitrationLost
+}
+
+/// How the channel reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Options {
+    /// Report each bus error as an [`Event::BusError`]. Off by default: on a
+    /// faulty bus there can be thousands a second. They are counted
+    /// ([`Statistics`]) either way.
+    pub bus_errors: bool,
+}
+
+impl Options {
+    /// The same, reporting bus errors or not.
+    #[must_use]
+    pub const fn with_bus_errors(mut self, bus_errors: bool) -> Self {
+        self.bus_errors = bus_errors;
+        self
+    }
 }
 
 /// esp-hal's driver, as the channel holds it.
@@ -181,7 +201,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             can.clear_rx_overrun();
         }
         if pending.contains(CanFdInterrupt::BusError) {
-            shared.counts.bus_error();
+            shared.bus_error(bus_error_kind(can.error_capture().kind));
         }
         if pending.contains(CanFdInterrupt::ArbitrationLost) {
             shared.arbitration_lost = shared.arbitration_lost.wrapping_add(1);
@@ -197,6 +217,19 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             }
         }
         shared.set_bus_state(bus_state(can.error_state()));
+        shared.set_warning(can.error_warning());
+    }
+}
+
+/// The kind of bus error esp-hal's capture gives.
+const fn bus_error_kind(kind: hal::BusErrorKind) -> BusErrorKind {
+    match kind {
+        hal::BusErrorKind::Bit => BusErrorKind::Bit,
+        hal::BusErrorKind::Crc => BusErrorKind::Crc,
+        hal::BusErrorKind::Form => BusErrorKind::Form,
+        hal::BusErrorKind::Ack => BusErrorKind::Acknowledgement,
+        hal::BusErrorKind::Stuff => BusErrorKind::Stuff,
+        hal::BusErrorKind::Unknown(_) => BusErrorKind::Other,
     }
 }
 
@@ -218,10 +251,11 @@ fn finish<T: Clone, const N: usize>(can: &mut Driver, shared: &mut Shared<Frame,
             _ => {}
         }
     }
+    // Not sent: aborted if that was asked for, else the controller gave up,
+    // which with no retransmission limit is on going bus-off.
+    let cause = if matches!(can.error_state(), ErrorState::BusOff) { Cause::BusOff } else { Cause::Unknown };
     for &(slot, sent) in &finished[..count] {
-        // Not sent: aborted if that was asked for, else the controller gave
-        // up (its retransmission limit, or bus-off).
-        let _ = shared.outstanding.finish(slot, sent.then(|| now.clone()));
+        let _ = if sent { shared.outstanding.finish(slot, Some(now.clone())) } else { shared.outstanding.give_up(slot, cause) };
         can.release_tx_buffer(slot);
     }
     shared.report();
@@ -298,7 +332,7 @@ impl<C: Clock, const N: usize> Can<C, N> {
     /// [`Error::StateInUse`] if `state` already serves a channel,
     /// [`Error::Config`] if the driver refuses the unlimited retransmission,
     /// and [`Error::Driver`] if the controller doesn't join the bus.
-    pub fn new(mut can: Driver, state: &'static State<C, N>, handler: InterruptHandler) -> Result<Self, Error> {
+    pub fn new(mut can: Driver, state: &'static State<C, N>, handler: InterruptHandler, options: Options) -> Result<Self, Error> {
         if state.with(|inner| inner.can.is_some()) {
             return Err(Error::StateInUse);
         }
@@ -313,6 +347,7 @@ impl<C: Clock, const N: usize> Can<C, N> {
             can.listen(interrupts());
             inner.can = Some(can);
             inner.capacity = capacity;
+            inner.shared.report_bus_errors = options.bus_errors;
             // Frames received before the interrupts were on raise none.
             inner.handle(&now);
         });

@@ -55,7 +55,8 @@ can-hal's `Frame`s, classic or FD (`ConfirmedChannel::new_fd`, for the S31), wit
 only, as FD frames upset a bus of classic controllers. FD frames go at the nominal bitrate: the
 controller is started without a data-phase timing, so one with the bit rate switch is refused. `filters` checks the acceptance filters in self-test
 loopback: from the configuration, set for a restart, as many as the chip holds, one too many, and
-none.
+none. `events` checks the error warning, bus errors and why a frame was given up, with no bus (GPIO 7
+and 8, free on an AtomS3 Lite).
 
 For the ESP32-S31 function coreboard, with the same toolchain, `cargo build-s31-coreboard --example loopback`
 and `cargo run-s31-coreboard --example loopback`: see `boards/s31-coreboard/`. CAN TX and RX are on GPIO 48 and 47. With

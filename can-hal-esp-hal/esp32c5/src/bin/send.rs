@@ -21,7 +21,7 @@
 use core::time::Duration;
 
 use can_hal::{BusStatus, CanFrame, CanId, ConfirmedTransmit, Event, Frame, ReceiveEvents, Statistics, TransmitId, TryTransmitError};
-use can_hal_esp_hal::canfd::{Can, Error, State};
+use can_hal_esp_hal::canfd::{Can, Error, Options, State};
 use can_hal_esp_hal_c5::{EspClock, NOMINAL_250K};
 use esp_backtrace as _;
 use esp_hal::canfd::{CanFd, Config, Mode};
@@ -47,7 +47,7 @@ fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
     let config = Config::default().with_mode(Mode::Normal).with_nominal_timing(NOMINAL_250K);
     let can = CanFd::new(peripherals.TWAI0, config).expect("the configuration fits").with_rx(peripherals.GPIO26).with_tx(peripherals.GPIO25);
-    let mut can = Can::new(can, &STATE, on_can).expect("the channel starts");
+    let mut can = Can::new(can, &STATE, on_can, Options::default()).expect("the channel starts");
     let capacity = ConfirmedTransmit::<Frame>::capacity(&can);
     println!("can-hal-esp-hal send, ESP32-C5: normal mode, 250 kbit/s, standard ids from {BASE_ID:03X}, capacity {capacity}");
 
@@ -79,6 +79,7 @@ fn main() -> ! {
                 Event::Transmitted { id, outcome } => println!("  report {id:?}: {outcome:?}"),
                 Event::Received(received) => println!("  received {:?}", received.frame()),
                 Event::BusStateChanged(state) => println!("  bus state: {state:?}"),
+                other => println!("  {other:?}"),
             }
         }
         println!("  {:?}, {:?}; {:?}", can.bus_state().expect("bus state"), can.error_counters().expect("counters"), can.statistics().expect("statistics"));

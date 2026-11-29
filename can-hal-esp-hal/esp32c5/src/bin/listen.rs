@@ -18,7 +18,7 @@
 use core::time::Duration;
 
 use can_hal::{BusStatus, CanId, Event, Frame, ReceiveEvents, Statistics};
-use can_hal_esp_hal::canfd::{Can, State};
+use can_hal_esp_hal::canfd::{Can, Options, State};
 use can_hal_esp_hal_c5::{CLOCK_HZ, EspClock, NOMINAL_250K as NOMINAL};
 use esp_backtrace as _;
 use esp_hal::canfd::{CanFd, Config, Mode, NOMINAL_TIMING_LIMITS};
@@ -89,7 +89,7 @@ fn main() -> ! {
     assert!(NOMINAL.is_valid(&NOMINAL_TIMING_LIMITS), "the timing fits the controller");
     let config = Config::default().with_mode(Mode::ListenOnly).with_nominal_timing(NOMINAL);
     let can = CanFd::new(peripherals.TWAI0, config).expect("the configuration fits").with_rx(peripherals.GPIO26).with_tx(peripherals.GPIO25);
-    let mut can = Can::new(can, &STATE, on_can).expect("the channel starts");
+    let mut can = Can::new(can, &STATE, on_can, Options::default()).expect("the channel starts");
     println!(
         "can-hal-esp-hal listen-only, ESP32-C5: {} bit/s, sample point {}.{}%, TX GPIO25 (held recessive), RX GPIO26",
         NOMINAL.bit_rate(CLOCK_HZ),
@@ -114,6 +114,7 @@ fn main() -> ! {
             }
             Some(Event::BusStateChanged(state)) => println!("bus state: {state:?}"),
             Some(Event::Transmitted { id, outcome }) => println!("transmitted {id:?}: {outcome:?} (in listen-only?)"),
+            Some(other) => println!("{other:?}"),
             None => {}
         }
         let elapsed = last.elapsed();

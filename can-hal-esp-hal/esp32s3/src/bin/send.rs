@@ -57,6 +57,7 @@ fn print_event(event: &Event<CanFrame, esp_hal::time::Instant>) {
         Event::Transmitted { id, outcome } => println!("  report {id:?}: {outcome:?}"),
         Event::Received(received) => println!("  received {:?}", received.frame()),
         Event::BusStateChanged(state) => println!("  bus state: {state:?}"),
+        other => println!("  {other:?}"),
     }
 }
 

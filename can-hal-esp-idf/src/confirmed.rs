@@ -28,7 +28,11 @@
 //! - **A stop** ([`Twai::stop`], or a restart) abandons the frames the controller has: each is
 //!   reported [`Failure::Unconfirmed`] (or, withdrawn, [`Abort::Unconfirmed`]), as it may have gone.
 //! - **The error state** is reported as [`Event::BusStateChanged`] when it changes, in its place
-//!   among the frames as near as the driver says: its warning level is error-active still.
+//!   among the frames as near as the driver says. The driver's warning state is error active
+//!   still, and is reported as [`Event::ErrorWarning`]: set in it, error passive and bus-off.
+//! - **Bus errors**, when the controller's [`Config::bus_errors`](crate::driver::Config) asks,
+//!   are reported as [`Event::BusError`], the driver telling bit, form, stuff and acknowledgement
+//!   errors apart.
 //! - **Its frames** are can-hal's: [`CanFrame`] for a classic bus, data and remote frames, each
 //!   with its DLC; or [`can_hal::Frame`] on a controller that has CAN FD (the ESP32-S31's), classic
 //!   or FD. A frame the channel's type can't carry (an FD frame, to a `CanFrame` channel) is passed
@@ -110,8 +114,11 @@ pub struct ConfirmedChannel<F: ChannelFrame = CanFrame> {
     next_id: u32,
     /// Oldest first.
     outstanding: VecDeque<Outstanding>,
-    /// The error state last reported.
+    /// The error state last reported, and the driver's last read: the warning level is its own.
     state: BusState,
+    latest: State,
+    /// Whether the warning level last reported was set.
+    warning: bool,
     /// Frames the driver counted sent that were withdrawn before they started (an ESP32-S3's
     /// abort), left out of the statistics.
     aborted_counted_sent: u64,
@@ -154,6 +161,8 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
             next_id: 0,
             outstanding: VecDeque::with_capacity(capacity),
             state: BusState::ErrorActive,
+            latest: State::Active,
+            warning: false,
             aborted_counted_sent: 0,
             frames: PhantomData,
         }
@@ -168,6 +177,10 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
     /// The next event, if there is one now. A marker only makes it look at the error state: a
     /// wake from another thread is left for the wait it is meant to end ([`Twai::take_wake`]).
     fn poll(&mut self) -> Option<Event<F, Duration>> {
+        // A change of warning level owed since a change of state was reported.
+        if let Some(event) = self.warning_changed() {
+            return Some(event);
+        }
         loop {
             let received = match self.twai.take() {
                 Some(Taken::Received(received)) => received,
@@ -181,6 +194,7 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
                 Received::Frame { frame, at_us } => F::from_twai(&frame).map(|frame| Event::Received(Timestamped::new(frame, Duration::from_micros(at_us)))),
                 Received::TxDone { at_us, ok, slot } => self.done(slot, ok, at_us),
                 Received::Abandoned { slot } => self.abandoned(slot),
+                Received::BusError(kind) => Some(Event::BusError(kind)),
             };
             if event.is_some() {
                 return event;
@@ -188,12 +202,26 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
         }
     }
 
-    /// The error state, if it is other than last reported.
+    /// The error state, if it is other than last reported, or else the warning level.
     fn state_changed(&mut self) -> Option<Event<F, Duration>> {
-        let state = bus_state(self.twai.state_change()?);
-        (state != self.state).then(|| {
+        if let Some(latest) = self.twai.state_change() {
+            self.latest = latest;
+        }
+        let state = bus_state(self.latest);
+        if state != self.state {
             self.state = state;
-            Event::BusStateChanged(state)
+            return Some(Event::BusStateChanged(state));
+        }
+        self.warning_changed()
+    }
+
+    /// The warning level, if it is other than last reported: set in the driver's every state but
+    /// error active.
+    fn warning_changed(&mut self) -> Option<Event<F, Duration>> {
+        let warning = self.latest != State::Active;
+        (warning != self.warning).then(|| {
+            self.warning = warning;
+            Event::ErrorWarning(warning)
         })
     }
 
@@ -222,7 +250,7 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
             return None;
         } else {
             self.twai.release(slot);
-            Outcome::Failed(Failure::GaveUp)
+            Outcome::Failed(if self.latest == State::BusOff { Failure::BusOff } else { Failure::GaveUp })
         };
         let outstanding = self.outstanding.remove(index)?;
         Some(Event::Transmitted { id: outstanding.id, outcome })

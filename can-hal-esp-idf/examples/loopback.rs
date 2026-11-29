@@ -49,6 +49,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             Some(Event::BusStateChanged(state)) => log::info!("the bus state is now {state:?}"),
+            Some(other) => log::info!("{other:?}"),
             None => {}
         }
     }

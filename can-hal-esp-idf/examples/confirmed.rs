@@ -47,6 +47,7 @@ fn next_report(channel: &mut ConfirmedChannel) -> anyhow::Result<(TransmitId, Ou
             Some(Event::Transmitted { id, outcome }) => return Ok((id, outcome)),
             Some(Event::BusStateChanged(state)) => log::info!("the bus state is now {state:?}"),
             Some(Event::Received(_)) | None => {}
+            other => log::info!("{other:?}"),
         }
     }
 }

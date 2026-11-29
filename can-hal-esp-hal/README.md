@@ -31,7 +31,8 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
   self-test (C5).
 - `esp32/`: `selftest` (on G26), `listen`, `abort`, `errata`, `busoff` (bus-off
   and `recover`, with no bus: TX G26, RX G27 not joined) and `busoff_rec` (the
-  same, with noise driven on RX) for an M5Stack Core2 (the
+  same, with noise driven on RX), and `events` (also in `esp32s3/` and `esp32c5/`: the
+  error warning, bus errors and why a frame was given up, with no bus) for an M5Stack Core2 (the
   original, with an AXP192) with a CAN unit on its Grove port A (TX G32, RX
   G33; `ESP_TWAI_TX`, `ESP_TWAI_RX` otherwise). They set up the controller
   only: a board that needs more (the Core2's PMU has to turn on the 5 V of
@@ -79,7 +80,7 @@ fn on_can() {
 
 // C5: esp-hal's driver, configured and with its pins, then the channel.
 let can = CanFd::new(peripherals.TWAI0, Config::default())?.with_rx(rx).with_tx(tx);
-let mut can = canfd::Can::new(can, &STATE, on_can)?;
+let mut can = canfd::Can::new(can, &STATE, on_can, canfd::Options::default())?;
 
 // S3 and C6: esp-hal's configuration (bit rate, mode, pins, filter), then the
 // channel, told which controller the configuration was built for.
@@ -211,6 +212,13 @@ layout while the chips' PACs name the fields differently.
   under that flood: none of the 97 frames reported `Aborted(Confirmed)` went,
   every frame not aborted was sent and reported `Sent`, none twice.
   `busoff` passed, and `busoff_rec` as above.
+- **The error events on hardware, 2026-11-29:** `events` passed on the ESP32 (the Core2), the
+  S3 (an AtomS3 Lite, GPIO7 and 8) and the C5 (GPIO4 and 5). Bit errors to bus-off set the warning,
+  went error passive and bus-off, and gave the frame up as `Failed(BusOff)`; after `recover`, error
+  active and the warning cleared. Reported, every bus error matched one counted (the C5's core
+  reports the errors after the first as form errors). With one pin and nobody acknowledging,
+  acknowledgement errors and error passive, never bus-off. The handlers count 16 to 23 of the 32
+  bus errors that bus-off takes, where ESP-IDF's counts them all (#40).
 - **The C6 on hardware:** an M5Stack NanoC6 (ESP32-C6 rev v0.1) with a
   CA-IS3050G CAN unit on its Grove port, on the same bus, 2026-11-29.
   `selftest` ran both controllers at once, each hearing its own frames only.

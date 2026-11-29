@@ -34,7 +34,7 @@ use esp_idf_svc::sys::{
     twai_rx_done_event_data_t, twai_state_change_event_data_t, twai_tx_done_event_data_t, xQueueGenericSendFromISR,
 };
 
-use can_hal::{CanId, Filter};
+use can_hal::{BusErrorKind, CanId, Filter};
 
 use crate::chip;
 use crate::frame::{FD_BRS, FD_ESI, Frame, Kind, MAX_DATA_LEN, fd_dlc_to_len};
@@ -47,9 +47,20 @@ const TX_RETRIES: i8 = -1;
 /// The ids of the markers put in the receive queue, wider than any CAN id, so never a frame's: the
 /// one that only rouses the reader ([`Twai::wake`]'s and the state-change interrupt's; which it
 /// was is in `Shared::woken` and `Shared::state_changed`), and the transmit-done interrupt's (with
-/// the time, in `dlc` how the transmission ended, and in `data[0]` which slot it was).
+/// the time, in `dlc` how the transmission ended, and in `data[0]` which slot it was), and the
+/// bus-error interrupt's (in `dlc` the error's kind, as [`BUS_ERROR_BIT`] and the others).
 const WAKE_ID: u32 = u32::MAX;
 const TX_DONE_ID: u32 = u32::MAX - 1;
+const BUS_ERROR_ID: u32 = u32::MAX - 2;
+/// A bus error's kind, in a bus-error marker's `dlc`: the bit of the driver's error flags
+/// (`twai_error_flags_t`) that says it.
+const BUS_ERROR_BIT: u8 = 1;
+const BUS_ERROR_FORM: u8 = 2;
+const BUS_ERROR_STUFF: u8 = 3;
+const BUS_ERROR_ACK: u8 = 4;
+/// Places a bus-error marker leaves free in the receive queue: bus errors are left out before
+/// frames are.
+const BUS_ERROR_MARGIN: usize = 4;
 /// How a transmission ended, in a transmit-done marker's `dlc`: without success, with, or
 /// abandoned by a stop.
 const TX_FAILED: u8 = 0;
@@ -120,13 +131,21 @@ pub struct Config {
     /// the bus's full load: a 250 kbit/s bus carries about 2,000 frames a second. More than
     /// [`TX_SLOTS`], as that much is kept for word of the frames handed over.
     pub rx_queue_len: usize,
+    /// Whether each bus error is reported, as [`Received::BusError`] (and so by the confirmed
+    /// channel as can-hal's `Event::BusError`). Off by default: on a faulty bus there can be
+    /// thousands a second. They are counted either way.
+    pub bus_errors: bool,
     filters: Filters,
 }
 
 impl Default for Config {
     /// 64 frames' room for the reader: 30 ms at full load at 250 kbit/s. No filters.
     fn default() -> Self {
-        Config { rx_queue_len: 64, filters: [None; FILTERS] }
+        Config {
+            rx_queue_len: 64,
+            bus_errors: false,
+            filters: [None; FILTERS],
+        }
     }
 }
 
@@ -140,6 +159,13 @@ impl Config {
     pub fn with_filters(mut self, filters: &[Filter]) -> Result<Self, TooManyFilters> {
         self.filters = filter_set(filters)?;
         Ok(self)
+    }
+
+    /// The same, reporting bus errors or not.
+    #[must_use]
+    pub const fn with_bus_errors(mut self, bus_errors: bool) -> Self {
+        self.bus_errors = bus_errors;
+        self
     }
 }
 
@@ -177,6 +203,9 @@ pub enum Received {
     /// The controller was stopped with the frame from `slot` not finished: it may have gone. The
     /// slot is free.
     Abandoned { slot: usize },
+    /// A bus error the driver reported, when they are asked for ([`Config::bus_errors`]). Left
+    /// out, though counted, when the queue is close to full.
+    BusError(BusErrorKind),
 }
 
 /// The controller's configuration, state and counts since it was created.
@@ -300,6 +329,8 @@ struct Shared {
     form_err: AtomicU32,
     stuff_err: AtomicU32,
     ack_err: AtomicU32,
+    /// Whether bus errors are put in the queue too ([`Config::bus_errors`]).
+    report_bus_errors: bool,
     overruns: AtomicU32,
     fifo_depths: [AtomicU32; 5],
     state: AtomicU32,
@@ -402,6 +433,7 @@ impl Twai {
             form_err: AtomicU32::new(0),
             stuff_err: AtomicU32::new(0),
             ack_err: AtomicU32::new(0),
+            report_bus_errors: config.bus_errors,
             overruns: AtomicU32::new(0),
             fifo_depths: Default::default(),
             state: AtomicU32::new(twai_error_state_t_TWAI_ERROR_ACTIVE),
@@ -453,6 +485,8 @@ impl Twai {
             Ok(handle) => {
                 (node.handle, node.bitrate, node.mode) = (Some(handle), bitrate, mode);
                 self.shared.state.store(twai_error_state_t_TWAI_ERROR_ACTIVE, Ordering::Relaxed);
+                // So that a reader of the state, the confirmed channel's, sees the reset.
+                self.shared.state_changed.store(true, Ordering::Relaxed);
                 self.shared.recovering.store(false, Ordering::Relaxed);
                 #[cfg(esp_idf_soc_twai_fd_supported)]
                 if first {
@@ -585,6 +619,13 @@ impl Twai {
         self.shared.give_room();
         Some(match rx.id {
             WAKE_ID => Taken::Look,
+            BUS_ERROR_ID => Taken::Received(Received::BusError(match rx.dlc {
+                BUS_ERROR_BIT => BusErrorKind::Bit,
+                BUS_ERROR_FORM => BusErrorKind::Form,
+                BUS_ERROR_STUFF => BusErrorKind::Stuff,
+                BUS_ERROR_ACK => BusErrorKind::Acknowledgement,
+                _ => BusErrorKind::Other,
+            })),
             TX_DONE_ID => {
                 let slot = rx.data[0].into();
                 Taken::Received(if rx.dlc == TX_ABANDONED {
@@ -851,6 +892,22 @@ impl Shared {
         false
     }
 
+    /// Takes a place in the receive queue as [`take_room`](Self::take_room) does, but only while
+    /// more than [`BUS_ERROR_MARGIN`] are free: for a bus error, which frames come before.
+    /// Inlined, as `take_room` is.
+    #[expect(clippy::inline_always, reason = "the interrupt handlers use it, and must not call into flash")]
+    #[inline(always)]
+    fn take_spare_room(&self) -> bool {
+        let mut room = self.room.load(Ordering::Relaxed);
+        while room > BUS_ERROR_MARGIN {
+            match self.room.compare_exchange_weak(room, room - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(now) => room = now,
+            }
+        }
+        false
+    }
+
     /// Gives back a place taken: something was taken out of the queue, or never went in.
     #[expect(clippy::inline_always, reason = "the interrupt handlers use it, and must not call into flash")]
     #[inline(always)]
@@ -983,6 +1040,14 @@ impl RxFrame {
         marker
     }
 
+    /// The marker that tells the reader of a bus error of `kind` ([`BUS_ERROR_BIT`] and the
+    /// others). Inlined, as [`wake`](Self::wake) is.
+    #[expect(clippy::inline_always, reason = "the interrupt handlers use it, and must not call into flash")]
+    #[inline(always)]
+    fn bus_error(kind: u8) -> Self {
+        RxFrame { id: BUS_ERROR_ID, dlc: kind, ..Self::wake() }
+    }
+
     fn to_frame(self) -> Option<Frame> {
         if self.fd {
             Frame::new_fd(self.id, self.ext, self.fd_flags, &self.data[..fd_dlc_to_len(self.dlc)])
@@ -1111,7 +1176,8 @@ unsafe extern "C" fn on_tx_done(_handle: twai_node_handle_t, event: *const twai_
 }
 
 /// Called from the driver's interrupt on a bus error or arbitration lost: counts each kind
-/// flagged.
+/// flagged, and, when bus errors are reported and there is room to spare, queues the first kind
+/// of bus error flagged.
 #[unsafe(link_section = ".iram1.esp_twai_on_error")]
 unsafe extern "C" fn on_error(_handle: twai_node_handle_t, event: *const twai_error_event_data_t, ctx: *mut c_void) -> bool {
     // SAFETY: as in `on_rx_done`; `event` is valid for the call, and the flags are a union of the
@@ -1127,7 +1193,18 @@ unsafe extern "C" fn on_error(_handle: twai_node_handle_t, event: *const twai_er
         }
         bit += 1;
     }
-    false
+    if !shared.report_bus_errors {
+        return false;
+    }
+    // The first bus error flagged (bit 0 is lost arbitration, not an error).
+    let mut kind = BUS_ERROR_BIT;
+    while kind <= BUS_ERROR_ACK && flags & (1 << kind) == 0 {
+        kind += 1;
+    }
+    if kind > BUS_ERROR_ACK || !shared.take_spare_room() {
+        return false;
+    }
+    queue_from_isr(shared, &RxFrame::bus_error(kind)).unwrap_or(false)
 }
 
 /// Called from the driver's interrupt when the error state changes: noted, and the reader woken to

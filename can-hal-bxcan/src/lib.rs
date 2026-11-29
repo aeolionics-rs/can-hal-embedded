@@ -107,8 +107,9 @@ pub struct Config {
     /// Whether the controller retries a frame until it is sent (the CAN
     /// default), or tries once and gives up (single-shot).
     pub retransmit: bool,
-    /// Whether to report each bus error, through [`Can::next_bus_error`].
-    /// Off by default: on a faulty bus there can be thousands a second.
+    /// Whether to report each bus error as an [`Event::BusError`]. Off by
+    /// default: on a faulty bus there can be thousands a second. They are
+    /// counted ([`Statistics`]) either way.
     pub bus_errors: bool,
     /// How many filter banks the channel uses, each in 32-bit mask mode on
     /// FIFO 0 and holding one live filter ([`Filterable`]): 1 to
@@ -157,53 +158,6 @@ impl Config {
         self.bus_errors = bus_errors;
         self
     }
-}
-
-/// A bus error the controller saw, from its last error code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-#[non_exhaustive]
-pub enum BusError {
-    /// More than five equal bits in a row.
-    Stuff,
-    /// A fixed-form field held an illegal bit.
-    Form,
-    /// The frame it sent wasn't acknowledged.
-    Acknowledgement,
-    /// It sent a recessive bit and read back a dominant one.
-    BitRecessive,
-    /// It sent a dominant bit and read back a recessive one.
-    BitDominant,
-    /// A received frame's CRC didn't match.
-    Crc,
-}
-
-impl BusError {
-    /// The error a last error code (ESR's LEC) stands for, if any.
-    pub(crate) const fn from_lec(lec: u32) -> Option<Self> {
-        Some(match lec {
-            1 => Self::Stuff,
-            2 => Self::Form,
-            3 => Self::Acknowledgement,
-            4 => Self::BitRecessive,
-            5 => Self::BitDominant,
-            6 => Self::Crc,
-            _ => return None,
-        })
-    }
-}
-
-/// Why the controller gave up on a frame, as [`Can::failure_cause`] tells
-/// it: bxCAN marks each mailbox's last attempt (TSR's ALST and TERR).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-#[non_exhaustive]
-pub enum FailureCause {
-    /// Its last attempt lost arbitration.
-    LostArbitration,
-    /// Its last attempt failed on an error (see [`Can::next_bus_error`]
-    /// for which, when bus errors are reported).
-    Error,
 }
 
 /// The errors of this backend.
@@ -283,7 +237,7 @@ impl<C: Clock, const N: usize> Can<C, N> {
             Ok(())
         })?;
         lay_out_filters(r, banks);
-        r.ier.write(interrupts(config));
+        r.ier.write(INTERRUPTS);
         Ok(Self { regs, state })
     }
 
@@ -326,11 +280,10 @@ impl<C: Clock, const N: usize> Can<C, N> {
             inner.outstanding = Outstanding::new();
             inner.bus_state = BusState::ErrorActive;
             inner.recovering = false;
-            inner.warning.forget();
+            inner.forget_warning();
             inner.report_bus_errors = config.bus_errors;
-            inner.bus_error = None;
         });
-        r.ier.write(interrupts(config));
+        r.ier.write(INTERRUPTS);
         Ok(())
     }
 
@@ -379,13 +332,12 @@ impl<C: Clock, const N: usize> Can<C, N> {
         self.stop()?;
         configure(self.registers(), config);
         self.set_filter_banks(banks);
-        self.registers().ier.write(interrupts(config));
+        self.registers().ier.write(INTERRUPTS);
         self.state.with(|inner| {
             inner.report_bus_errors = config.bus_errors;
-            inner.bus_error = None;
             inner.bus_state = BusState::ErrorActive;
             inner.recovering = false;
-            inner.warning.forget();
+            inner.forget_warning();
         });
         Ok(())
     }
@@ -422,50 +374,6 @@ impl<C: Clock, const N: usize> Can<C, N> {
         self.registers().msr.read() & MSR_INAK == 0
     }
 
-    /// The next bus error, waiting for one, when the channel was configured
-    /// to report them ([`Config::bus_errors`]); otherwise it waits for ever.
-    /// Errors that come faster than they are read are counted
-    /// ([`Statistics`]) but only the latest is kept.
-    pub async fn next_bus_error(&self) -> BusError {
-        poll_fn(|cx| {
-            self.state.with(|inner| {
-                if let Some(error) = inner.bus_error.take() {
-                    Poll::Ready(error)
-                } else {
-                    inner.error_waker = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            })
-        })
-        .await
-    }
-
-    /// Whether either error counter is at the warning level (96 or more)
-    /// once that has changed since the last call, waiting for a change. It
-    /// changes with the counters, so not in step with
-    /// [`Event::BusStateChanged`]: it is still set when the channel becomes
-    /// error passive or goes bus-off (can-hal's [`BusState`] has no warning
-    /// state). Changes that come faster than they are read are merged, so a
-    /// change and back may go unseen.
-    pub async fn next_warning_change(&self) -> bool {
-        let regs = self.regs;
-        poll_fn(|cx| {
-            self.state.with(|inner| {
-                inner.update_bus_state(regs.get());
-                inner.warning.poll_change(cx)
-            })
-        })
-        .await
-    }
-
-    /// Why the controller gave up on transmission `id`, reported
-    /// [`Failed`](can_hal::Outcome::Failed), if it said; taken, so asked
-    /// once. Only the latest few are kept: ask as the report is read.
-    #[must_use]
-    pub fn failure_cause(&self, id: TransmitId) -> Option<FailureCause> {
-        self.state.with(|inner| inner.take_cause(id))
-    }
-
     /// The next event, waiting for one.
     pub async fn next_event(&self) -> Event<CanFrame, C::Instant> {
         let regs = self.regs;
@@ -484,13 +392,10 @@ impl<C: Clock, const N: usize> Can<C, N> {
     }
 }
 
-/// The interrupts `config` needs: transmissions finished, frames received,
-/// overruns, error warning, error passive and bus-off, and each bus error if
-/// reported.
-const fn interrupts(config: Config) -> u32 {
-    let base = IER_TMEIE | IER_FMPIE0 | IER_FMPIE1 | IER_FOVIE0 | IER_FOVIE1 | IER_EWGIE | IER_EPVIE | IER_BOFIE | IER_ERRIE;
-    if config.bus_errors { base | IER_LECIE } else { base }
-}
+/// The interrupts the channel uses: transmissions finished, frames received,
+/// overruns, error warning, error passive and bus-off, and each bus error,
+/// counted whether or not it is reported.
+const INTERRUPTS: u32 = IER_TMEIE | IER_FMPIE0 | IER_FMPIE1 | IER_FOVIE0 | IER_FOVIE1 | IER_EWGIE | IER_EPVIE | IER_BOFIE | IER_ERRIE | IER_LECIE;
 
 /// Takes the controller out of sleep into initialisation mode and
 /// configures it; the filters stay as they are.

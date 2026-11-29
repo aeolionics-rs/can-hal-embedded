@@ -162,6 +162,7 @@ fn main() -> anyhow::Result<()> {
             Some(Event::Transmitted { outcome: Outcome::Sent(_), .. }) => sent += 1,
             Some(Event::Transmitted { outcome, .. }) => log::warn!("a frame: {outcome:?}"),
             Some(Event::BusStateChanged(state)) => log::warn!("the bus state is now {state:?}"),
+            Some(other) => log::info!("{other:?}"),
             None => {}
         }
     }
