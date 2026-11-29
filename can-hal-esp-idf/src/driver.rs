@@ -44,9 +44,10 @@ use crate::frame::{FD_BRS, FD_ESI, Frame, Kind, MAX_DATA_LEN, fd_dlc_to_len};
 /// arbitration to another device's is dropped. Alone on the bus, a frame nobody acknowledges is
 /// retransmitted until somebody does.
 const TX_RETRIES: i8 = -1;
-/// The ids of the markers put in the receive queue, wider than any CAN id, so never a frame's:
-/// [`Twai::wake`]'s, and the transmit-done interrupt's (with the time, in `dlc` how the
-/// transmission ended, and in `data[0]` which slot it was).
+/// The ids of the markers put in the receive queue, wider than any CAN id, so never a frame's: the
+/// one that only rouses the reader ([`Twai::wake`]'s and the state-change interrupt's; which it
+/// was is in `Shared::woken` and `Shared::state_changed`), and the transmit-done interrupt's (with
+/// the time, in `dlc` how the transmission ended, and in `data[0]` which slot it was).
 const WAKE_ID: u32 = u32::MAX;
 const TX_DONE_ID: u32 = u32::MAX - 1;
 /// How a transmission ended, in a transmit-done marker's `dlc`: without success, with, or
@@ -303,6 +304,10 @@ struct Shared {
     fifo_depths: [AtomicU32; 5],
     state: AtomicU32,
     state_changed: AtomicBool,
+    /// Another thread has woken the reader ([`Twai::wake`]) since it last looked
+    /// ([`Twai::take_wake`]). A flag beside the marker, so that a reader that takes the marker
+    /// without waiting leaves the wake for the next wait.
+    woken: AtomicBool,
 }
 
 /// A frame being transmitted. The driver reads it until transmission completes, from its
@@ -343,7 +348,9 @@ unsafe impl Send for Node {}
 
 /// What [`Twai::take`] found.
 pub(crate) enum Taken {
-    Woken,
+    /// Nothing to return, but the reader looks round: a wake ([`Twai::take_wake`]), a change of
+    /// error state ([`Twai::state_change`]), or a frame this crate can't hold.
+    Look,
     Received(Received),
 }
 
@@ -396,6 +403,7 @@ impl Twai {
             fifo_depths: Default::default(),
             state: AtomicU32::new(twai_error_state_t_TWAI_ERROR_ACTIVE),
             state_changed: AtomicBool::new(false),
+            woken: AtomicBool::new(false),
         });
         let tx = Internal::new(core::array::from_fn(|_| TxSlot {
             // SAFETY: a plain C struct for which all-zero is valid.
@@ -540,19 +548,30 @@ impl Twai {
     }
 
     /// Waits up to `timeout` for a received frame, or word that a transmission finished. `None`
-    /// on timeout, or when woken by [`wake`](Self::wake).
+    /// on timeout, when woken by [`wake`](Self::wake) (which it takes), or when the error state
+    /// changed ([`state_change`](Self::state_change) says to what).
     #[must_use]
     pub fn recv(&self, timeout: Duration) -> Option<Received> {
         match self.take_within(TickType::from(timeout).ticks())? {
-            Taken::Woken => None,
+            Taken::Look => {
+                let _ = self.take_wake();
+                None
+            }
             Taken::Received(received) => Some(received),
         }
     }
 
-    /// What is next, without waiting, telling a [`wake`](Self::wake) from an empty queue, which
+    /// What is next, without waiting, telling a marker from an empty queue, which
     /// [`recv`](Self::recv) can't: `None` if there is nothing.
     pub(crate) fn take(&self) -> Option<Taken> {
         self.take_within(0)
+    }
+
+    /// Whether another thread has [woken](Self::wake) the reader since it last asked, which it
+    /// takes: so a wake is kept until a wait that ends on one asks, however many markers were
+    /// taken meanwhile.
+    pub(crate) fn take_wake(&self) -> bool {
+        self.shared.woken.swap(false, Ordering::Acquire)
     }
 
     /// What is next, waiting up to `ticks`; its place in the queue is free again.
@@ -560,7 +579,7 @@ impl Twai {
         let (rx, _) = self.shared.rx.recv_front(ticks)?;
         self.shared.give_room();
         Some(match rx.id {
-            WAKE_ID => Taken::Woken,
+            WAKE_ID => Taken::Look,
             TX_DONE_ID => {
                 let slot = rx.data[0].into();
                 Taken::Received(if rx.dlc == TX_ABANDONED {
@@ -572,7 +591,7 @@ impl Twai {
             // Not a frame this crate can hold: nothing to say of it, but the reader looks round.
             _ => match rx.to_frame() {
                 Some(frame) => Taken::Received(Received::Frame { frame, at_us: rx.ts }),
-                None => Taken::Woken,
+                None => Taken::Look,
             },
         })
     }
@@ -585,9 +604,13 @@ impl Twai {
         self.shared.rx.peek_front(TickType::from(timeout).ticks()).is_some()
     }
 
-    /// Ends the reader's wait in [`recv`](Self::recv) early, with nothing: another thread has
-    /// something for it to do.
+    /// Ends the reader's wait in [`recv`](Self::recv), or the confirmed channel's
+    /// [`receive_event_timeout`](can_hal::ReceiveEvents::receive_event_timeout), early, with
+    /// nothing: another thread has something for it to do. A reader not waiting keeps the wake
+    /// for its next such wait.
     pub fn wake(&self) {
+        // The flag first, so that a reader the marker rouses sees it.
+        self.shared.woken.store(true, Ordering::Release);
         // No room: the reader has frames to wake it anyway, as no more than TX_SLOTS places are
         // kept.
         if self.shared.take_room() && self.shared.rx.send_back(RxFrame::wake(), 0).is_err() {

@@ -84,7 +84,7 @@ impl ChannelFrame for can_hal::Frame {
 }
 
 /// The longest a blocking receive sleeps on the queue before it looks again, for a change of
-/// error state whose wake found no room.
+/// error state whose marker found no room.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
 /// A frame handed over and not yet reported: its id, its transmit slot, and whether its sender has
@@ -93,15 +93,6 @@ struct Outstanding {
     id: TransmitId,
     slot: usize,
     withdrawn: bool,
-}
-
-/// What one look at the controller found.
-enum Polled<F> {
-    Event(Event<F, Duration>),
-    /// Another thread woke the reader ([`Twai::wake`]).
-    Woken,
-    /// Nothing, for now.
-    Empty,
 }
 
 /// The controller as a confirmed channel of can-hal's frames `F` ([`ConfirmedTransmit`] and
@@ -167,22 +158,25 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
         &self.twai
     }
 
-    /// The next event, if there is one now.
-    fn poll(&mut self) -> Polled<F> {
+    /// The next event, if there is one now. A marker only makes it look at the error state: a
+    /// wake from another thread is left for the wait it is meant to end ([`Twai::take_wake`]).
+    fn poll(&mut self) -> Option<Event<F, Duration>> {
         loop {
             let received = match self.twai.take() {
                 Some(Taken::Received(received)) => received,
-                // A wake comes when the error state changes, as well as from another thread.
-                Some(Taken::Woken) => return self.state_changed().map_or(Polled::Woken, Polled::Event),
-                None => return self.state_changed().map_or(Polled::Empty, Polled::Event),
+                Some(Taken::Look) => match self.state_changed() {
+                    Some(event) => return Some(event),
+                    None => continue,
+                },
+                None => return self.state_changed(),
             };
             let event = match received {
                 Received::Frame { frame, at_us } => F::from_twai(&frame).map(|frame| Event::Received(Timestamped::new(frame, Duration::from_micros(at_us)))),
                 Received::TxDone { at_us, ok, slot } => self.done(slot, ok, at_us),
                 Received::Abandoned { slot } => self.abandoned(slot),
             };
-            if let Some(event) = event {
-                return Polled::Event(event);
+            if event.is_some() {
+                return event;
             }
         }
     }
@@ -309,44 +303,40 @@ impl<F: ChannelFrame> ReceiveEvents<F> for ConfirmedChannel<F> {
     type Error = EspError;
     type Timestamp = Duration;
 
-    /// Waits for the next event. A [`wake`](Twai::wake) doesn't end the wait.
+    /// Waits for the next event. A [`wake`](Twai::wake) doesn't end the wait, and is kept for a
+    /// [`receive_event_timeout`](Self::receive_event_timeout).
     fn receive_event(&mut self) -> Result<Event<F, Duration>, EspError> {
         loop {
-            match self.poll() {
-                Polled::Event(event) => return Ok(event),
-                Polled::Woken | Polled::Empty => {
-                    let _ = self.twai.wait(LOOK_EVERY);
-                }
+            if let Some(event) = self.poll() {
+                return Ok(event);
             }
+            let _ = self.twai.wait(LOOK_EVERY);
         }
     }
 
+    /// The next event, if there is one now. A [`wake`](Twai::wake) is kept for a
+    /// [`receive_event_timeout`](Self::receive_event_timeout).
     fn try_receive_event(&mut self) -> Result<Option<Event<F, Duration>>, EspError> {
-        loop {
-            match self.poll() {
-                Polled::Event(event) => return Ok(Some(event)),
-                Polled::Woken => {}
-                Polled::Empty => return Ok(None),
-            }
-        }
+        Ok(self.poll())
     }
 
     /// Waits up to `timeout` for the next event; `None` when it runs out, or early when another
-    /// thread [wakes](Twai::wake) the reader.
+    /// thread [wakes](Twai::wake) the reader, during the wait or before it while the reader wasn't
+    /// waiting. Nothing else ends it early: a change of error state that brings no event, say.
     fn receive_event_timeout(&mut self, timeout: Duration) -> Result<Option<Event<F, Duration>>, EspError> {
         let until = Instant::now() + timeout;
         loop {
-            match self.poll() {
-                Polled::Event(event) => return Ok(Some(event)),
-                Polled::Woken => return Ok(None),
-                Polled::Empty => {
-                    let left = until.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Ok(None);
-                    }
-                    let _ = self.twai.wait(left.min(LOOK_EVERY));
-                }
+            if let Some(event) = self.poll() {
+                return Ok(Some(event));
             }
+            if self.twai.take_wake() {
+                return Ok(None);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            let _ = self.twai.wait(left.min(LOOK_EVERY));
         }
     }
 }
