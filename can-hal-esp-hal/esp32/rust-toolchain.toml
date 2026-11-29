@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026-2026. Aeolionics, LLC
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# The esp toolchain for Xtensa, held at 1.97.0.0: 1.98.1.0 and later ship an
+# Xtensa LLVM miscompile (espressif/llvm-project#139).
+[toolchain]
+channel = "esp"

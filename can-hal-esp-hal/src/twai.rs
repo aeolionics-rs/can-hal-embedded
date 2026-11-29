@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The classic TWAI controller (CAN 2.0; the ESP32-S3's, and the ESP32-C6's
-//! two) as a can-hal channel with confirmed transmission, over esp-hal 1.2's
-//! `twai` driver.
+//! The classic TWAI controller (CAN 2.0; the ESP32's and the ESP32-S3's, and
+//! the ESP32-C6's two) as a can-hal channel with confirmed transmission, over
+//! esp-hal 1.2's `twai` driver. On the ESP32, see the README for the errata
+//! not yet worked around.
 //!
 //! The application builds esp-hal's [`TwaiConfiguration`] (bit rate, mode,
 //! pins, acceptance filter), and hands it to [`Can::new`] with the
@@ -251,7 +252,15 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             shared.arbitration_lost = shared.arbitration_lost.wrapping_add(1);
             let _ = r.arb_lost_cap().read();
         }
-        if int.tx_int_st().bit_is_set() {
+        // The ESP32 can lose a transmit interrupt that comes on the clock cycle
+        // the interrupt register is read (ESP-IDF's
+        // `TWAI_LL_HAS_INTR_LOST_ISSUE`): a frame outstanding with the buffer
+        // free has finished all the same, as ESP-IDF's driver takes it.
+        #[cfg(feature = "esp32")]
+        let transmitted = int.tx_int_st().bit_is_set() || (r.status().read().bits() & STATUS_TX_BUFFER_FREE != 0 && shared.outstanding.unfinished().next().is_some());
+        #[cfg(not(feature = "esp32"))]
+        let transmitted = int.tx_int_st().bit_is_set();
+        if transmitted {
             // The buffer is free again. A frame asked back: the controller
             // marks the transmission complete on an abort whether or not it
             // went (seen on the bus), so what `abort` saw says. Otherwise sent
@@ -462,6 +471,14 @@ impl<C: Clock, const N: usize> ReceiveEvents<CanFrame> for Can<C, N> {
     }
 
     fn try_receive_event(&mut self) -> Result<Option<Event<CanFrame, C::Instant>>, Error> {
+        // On the ESP32 a lost transmit interrupt raises none to look again
+        // (see `Inner::handle`), so with a frame outstanding, look here.
+        #[cfg(feature = "esp32")]
+        self.state.with(|inner| {
+            if inner.shared.outstanding.unfinished().next().is_some() {
+                inner.handle(&C::now());
+            }
+        });
         Ok(self.with(|_, shared, _| shared.events.pop()))
     }
 
