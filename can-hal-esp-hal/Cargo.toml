@@ -10,8 +10,9 @@ publish = false
 [workspace]
 
 [features]
-# One chip, which picks its controller's backend: the classic TWAI on the S3
-# and C6, CAN FD on the C5.
+# One chip, which picks its controller's backend: the classic TWAI on the
+# ESP32, S3 and C6, CAN FD on the C5.
+esp32 = ["twai", "esp-hal/esp32"]
 esp32s3 = ["twai", "esp-hal/esp32s3"]
 esp32c6 = ["twai", "esp-hal/esp32c6"]
 esp32c5 = ["canfd", "esp-hal/esp32c5"]

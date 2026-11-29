@@ -5,7 +5,7 @@
 //! [can-hal](can_hal) backends for the ESP32's CAN controllers, `no_std`,
 //! over esp-hal's drivers (both unstable, so esp-hal's `unstable` feature):
 //!
-//! - [`twai`] (features `esp32s3`, `esp32c6`): the classic TWAI controller
+//! - [`twai`] (features `esp32`, `esp32s3`, `esp32c6`): the classic TWAI controller
 //!   (an SJA1000-like core), over esp-hal 1.2's `twai` driver.
 //! - [`canfd`] (feature `esp32c5`): the CAN FD controller (a CTU CAN FD core)
 //!   of the ESP32-C5, over esp-hal's `canfd` driver, on its main branch only
@@ -32,11 +32,15 @@
 
 #![no_std]
 
-#[cfg(not(any(feature = "esp32s3", feature = "esp32c5", feature = "esp32c6")))]
-compile_error!("enable one chip feature: esp32s3, esp32c5 or esp32c6");
+#[cfg(not(any(feature = "esp32", feature = "esp32s3", feature = "esp32c5", feature = "esp32c6")))]
+compile_error!("enable one chip feature: esp32, esp32s3, esp32c5 or esp32c6");
 
-#[cfg(any(all(feature = "esp32s3", feature = "esp32c5"), all(feature = "esp32s3", feature = "esp32c6"), all(feature = "esp32c5", feature = "esp32c6")))]
-compile_error!("enable one chip feature only: esp32s3, esp32c5 or esp32c6");
+#[cfg(any(
+    all(feature = "esp32", any(feature = "esp32s3", feature = "esp32c5", feature = "esp32c6")),
+    all(feature = "esp32s3", any(feature = "esp32c5", feature = "esp32c6")),
+    all(feature = "esp32c5", feature = "esp32c6")
+))]
+compile_error!("enable one chip feature only: esp32, esp32s3, esp32c5 or esp32c6");
 
 mod shared;
 

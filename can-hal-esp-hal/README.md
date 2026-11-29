@@ -7,6 +7,7 @@ of our own. Young: see Known gaps below.
 
 | Chip | Controller | esp-hal driver | esp-hal | Toolchain |
 |---|---|---|---|---|
+| ESP32 | TWAI (classic CAN, SJA1000-like), with errata | `twai` (unstable) | 1.2.3, crates.io | esp 1.97.0.0 |
 | ESP32-S3 | TWAI (classic CAN, SJA1000-like) | `twai` (unstable) | 1.2.3, crates.io | esp 1.97.0.0 |
 | ESP32-C6 | TWAI, two of them | `twai` (unstable) | 1.2.3, crates.io | Rust 1.100.0 |
 | ESP32-C5 | CAN FD (CTU CAN FD core) | `canfd` (unstable) | main, pinned | Rust 1.100.0 |
@@ -20,14 +21,18 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
 
 ## Layout
 
-- `src/`: the library. One chip feature, `esp32s3`, `esp32c6` or `esp32c5`,
+- `src/`: the library. One chip feature, `esp32`, `esp32s3`, `esp32c6` or `esp32c5`,
   picks its controller's backend (features `twai` and `canfd`, set by the chip
   features): `twai.rs` or `canfd.rs`, with `shared.rs` between them. Another
   chip with the classic TWAI is one more chip feature, once it has been run.
-- `esp32s3/`, `esp32c6/`, `esp32c5/`: one workspace per chip, each with a self-test binary
+- `esp32/`, `esp32s3/`, `esp32c6/`, `esp32c5/`: one workspace per chip, each with a self-test binary
   that needs no bus and no transceiver: TX and RX on one pin (GPIO4, its
   halves taken with `split`) make a bus of one node, in self-test mode (S3, with self reception) or loopback
   self-test (C5).
+- `esp32/`: `selftest` (on G26), `listen` and `abort` for an M5Stack Core2 (the
+  original, with an AXP192) with a CAN unit on its Grove port A (TX G32, RX
+  G33; `ESP_TWAI_TX`, `ESP_TWAI_RX` otherwise). Each first turns on the 5 V
+  the Core2's PMU gives the port, as M5Stack's M5Unified does.
 - `esp32c6/`: programs for an M5Stack NanoC6 with a CAN unit on its Grove
   port (TX GPIO2, RX GPIO1; `ESP_TWAI_TX`, `ESP_TWAI_RX` at build time
   otherwise): `selftest` runs both controllers at once, each on a pin of its
@@ -40,8 +45,8 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
 - `esp32c5/src/bin/send.rs`: normal mode on that bus: per round, more
   frames than the buffers hold, the last taken aborted, the reports printed.
   Standard identifiers only (from 0x7A0).
-- `check.sh [esp32s3|esp32c5|esp32c6]`: lints the library for each chip
-  named (all three by default), then lints and builds that chip's programs.
+- `check.sh [esp32|esp32s3|esp32c5|esp32c6]`: lints the library for each chip
+  named (all of them by default), then lints and builds that chip's programs.
   CI runs it for the C5 and the C6.
 
 ### Why two esp-hals
@@ -106,7 +111,7 @@ priorities, and `listen` / `interrupts` / `clear_interrupts`.
   got 1 of its 20 frames out. With no limit, all 20, after 95 lost
   arbitrations.
 
-**S3 and C6, TWAI.** esp-hal 1.2.3's blocking `twai` sends and receives
+**ESP32, S3 and C6, TWAI.** esp-hal 1.2.3's blocking `twai` sends and receives
 frames, but keeps the interrupts to itself (`listen` is on a private trait)
 and doesn't report whether a transmission succeeded, nor abort one. The
 backend reaches those through the controller's registers
@@ -123,7 +128,21 @@ layout while the chips' PACs name the fields differently.
   the abort and its buffer was free just after; otherwise
   `Aborted(Unconfirmed)`: it may yet win arbitration and go, or lose it and
   be dropped. On a busy bus, captured by another node, none of the frames
-  reported `Confirmed` went, on the S3 and on both of the C6's controllers.
+  reported `Confirmed` went, on the ESP32, the S3 and both of the C6's
+  controllers.
+- **The ESP32's errata** (ESP-IDF's `TWAI_LL_HAS_*`). esp-hal holds the
+  receive error counter at 128 in listen-only mode, so the controller can't
+  send dominant error bits there (`LOM_DOM`). The channel takes a frame
+  outstanding with the transmit buffer free as finished, as a transmit
+  interrupt can be lost when the interrupt register is read on the cycle it
+  comes (`INTR_LOST`), and with a frame outstanding looks for that from
+  `try_receive_event` too, as no interrupt comes then. **Not yet worked
+  around:** a bus error in a frame's data or CRC field can spoil the next
+  frame's data (`RX_FRAME`); an overrun that fills the 64-frame count leaves
+  the receive FIFO unrecoverable (`RX_FIFO`); and bus-off recovery can stall
+  with the receive error counter non-zero (`BUSOFF_REC`). ESP-IDF resets the
+  controller for the first two. Until this backend does, don't trust the
+  ESP32 with data on a bus with errors.
 
 - One transmit buffer, so a capacity of one.
 - A 64-byte receive FIFO, a handful of frames: the handler must run promptly.
@@ -160,6 +179,14 @@ layout while the chips' PACs name the fields differently.
   over one at a time as each report freed the buffer, all `Sent` in order.
   Another node's capture showed the frames in that order every round and
   never those refused. No errors.
+- **The ESP32 on hardware:** an M5Stack Core2 (ESP32 rev v3.0, AXP192) with a
+  CA-IS3050G CAN unit on Grove port A, on the same bus, 2026-11-29. `selftest`
+  passed; `listen` heard another node's frames, all of them, error passive as
+  on the S3; `abort` under another node's flood of higher-priority frames: of
+  the 92 frames reported `Aborted(Confirmed)`, none went; of 108 reported
+  `Unconfirmed`, 105 went; every frame not aborted was sent and reported
+  `Sent`. The Core2 draws about 525 mA from USB once the PMU is set up,
+  most of it charging its battery.
 - **The C6 on hardware:** an M5Stack NanoC6 (ESP32-C6 rev v0.1) with a
   CA-IS3050G CAN unit on its Grove port, on the same bus, 2026-11-29.
   `selftest` ran both controllers at once, each hearing its own frames only.
