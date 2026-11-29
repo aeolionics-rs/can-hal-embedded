@@ -151,7 +151,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
                 let rfr = r.rfr[fifo].read();
                 if rfr & RFR_FOVR != 0 {
                     r.rfr[fifo].write(RFR_FOVR);
-                    self.counts.rx_overruns += 1;
+                    self.counts.overrun();
                 }
                 if rfr & RFR_FMP == 0 {
                     break;
@@ -191,7 +191,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             match happening {
                 Happening::Finished { mailbox, sent, cause } => {
                     if sent {
-                        self.counts.tx_frames += 1;
+                        self.counts.sent();
                     }
                     if let Some(Finished { id, gave_up: true }) = self.outstanding.finish(mailbox, sent.then(|| now.clone()))
                         && let Some(cause) = cause
@@ -220,7 +220,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         {
             r.esr.write(LEC_SOFTWARE << ESR_LEC_SHIFT);
             self.bus_error = Some(error);
-            self.counts.bus_errors += 1;
+            self.counts.bus_error();
             if let Some(waker) = self.error_waker.take() {
                 waker.wake();
             }
@@ -233,7 +233,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         while let Some((id, done)) = self.outstanding.pop_report() {
             let outcome = outcome(done);
             if matches!(outcome, can_hal::Outcome::Failed(_)) {
-                self.counts.tx_failed += 1;
+                self.counts.failed();
             }
             // There is always room: received frames leave space for every
             // outstanding report and a change of bus state.
@@ -242,11 +242,11 @@ impl<T: Clone, const N: usize> Inner<T, N> {
     }
 
     fn push_received(&mut self, frame: CanFrame, now: &T) {
-        self.counts.rx_frames += 1;
+        self.counts.received();
         if self.events.free() > self.outstanding.len() + 1 {
             let _ = self.events.push(Event::Received(Timestamped::new(frame, now.clone())));
         } else {
-            self.counts.rx_dropped += 1;
+            self.counts.dropped();
         }
     }
 

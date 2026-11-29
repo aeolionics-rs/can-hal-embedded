@@ -132,7 +132,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         let ir = r.ir.read();
         r.ir.write(ir);
         if ir & IR_RF0L != 0 {
-            self.counts.rx_overruns += 1;
+            self.counts.overrun();
         }
 
         // The transmit buffers' state, before the Tx events are read: a
@@ -195,7 +195,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         for (_, happening) in happened.iter_mut().filter_map(Option::take) {
             match happening {
                 Happening::Sent { mailbox } => {
-                    self.counts.tx_frames += 1;
+                    self.counts.sent();
                     self.outstanding.finish(mailbox, Some(now.clone()));
                 }
                 Happening::Received(frame) => self.push_received(frame, now),
@@ -263,7 +263,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         while let Some((id, done)) = self.outstanding.pop_report() {
             let outcome = outcome(done);
             if matches!(outcome, can_hal::Outcome::Failed(_)) {
-                self.counts.tx_failed += 1;
+                self.counts.failed();
             }
             // There is always room: received frames leave space for every
             // outstanding report and a change of bus state.
@@ -272,11 +272,11 @@ impl<T: Clone, const N: usize> Inner<T, N> {
     }
 
     fn push_received(&mut self, frame: Frame, now: &T) {
-        self.counts.rx_frames += 1;
+        self.counts.received();
         if self.events.free() > self.outstanding.len() + 1 {
             let _ = self.events.push(Event::Received(Timestamped::new(frame, now.clone())));
         } else {
-            self.counts.rx_dropped += 1;
+            self.counts.dropped();
         }
     }
 
@@ -295,7 +295,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             let error = BusError::from_lec((psr >> PSR_LEC_SHIFT) & 0b111).or_else(|| BusError::from_lec((psr >> PSR_DLEC_SHIFT) & 0b111));
             if let Some(error) = error {
                 self.bus_error = Some(error);
-                self.counts.bus_errors += 1;
+                self.counts.bus_error();
                 if let Some(waker) = self.error_waker.take() {
                     waker.wake();
                 }
