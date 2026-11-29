@@ -320,6 +320,7 @@ impl<C: Clock, const N: usize> Can<C, N> {
             inner.events = Queue::new();
             inner.outstanding = Outstanding::new();
             inner.bus_state = BusState::ErrorActive;
+            inner.recovering = false;
             inner.warning.forget();
             inner.report_bus_errors = config.bus_errors;
             inner.bus_error = None;
@@ -378,6 +379,7 @@ impl<C: Clock, const N: usize> Can<C, N> {
             inner.report_bus_errors = config.bus_errors;
             inner.bus_error = None;
             inner.bus_state = BusState::ErrorActive;
+            inner.recovering = false;
             inner.warning.forget();
         });
         Ok(())
@@ -751,16 +753,33 @@ impl BusStatus for Status {
     }
 }
 
+/// Whether [`Recover::recover`] is to start recovery: the controller is
+/// bus-off, and its recovery hasn't started.
+const fn starts_recovery(state: BusState, recovering: bool) -> bool {
+    matches!(state, BusState::BusOff) && !recovering
+}
+
 impl<C: Clock, const N: usize> Recover for Can<C, N> {
     type Error = Error;
 
     /// bxCAN recovers when software enters and leaves initialisation mode
-    /// (with automatic bus-off management off, as here).
+    /// (with automatic bus-off management off, as here). If it isn't bus-off,
+    /// or its recovery has started, this does nothing: entering
+    /// initialisation again would take a controller on the bus off it, and
+    /// could restart a recovery.
     fn recover(&mut self) -> Result<(), Error> {
         let r = self.registers();
+        let start = self.state.with(|inner| {
+            inner.update_bus_state(r);
+            starts_recovery(inner.bus_state, inner.recovering)
+        });
+        if !start {
+            return Ok(());
+        }
         r.mcr.modify(|mcr| mcr | MCR_INRQ);
         wait_for(r, MSR_INAK, MSR_INAK)?;
         r.mcr.modify(|mcr| mcr & !MCR_INRQ);
+        self.state.with(|inner| inner.recovering = true);
         Ok(())
     }
 }
@@ -778,5 +797,19 @@ impl<C: Clock, const N: usize> Statistics for Can<C, N> {
         statistics.tx_failed = Some(counts.tx_failed);
         statistics.bus_errors = Some(counts.bus_errors);
         Ok(statistics)
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::starts_recovery;
+    use can_hal::BusState;
+
+    #[test]
+    fn only_a_bus_off_controller_not_yet_recovering_starts() {
+        assert!(starts_recovery(BusState::BusOff, false));
+        assert!(!starts_recovery(BusState::BusOff, true));
+        assert!(!starts_recovery(BusState::ErrorActive, false));
+        assert!(!starts_recovery(BusState::ErrorPassive, false));
     }
 }

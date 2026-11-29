@@ -526,9 +526,15 @@ impl<C: Clock, const N: usize> Recover for Can<C, N> {
     type Error = Error;
 
     /// Asks the bus-off controller to rejoin, after 128 runs of 11 recessive
-    /// bits; does nothing if it isn't bus-off.
+    /// bits. Does nothing if it isn't bus-off (esp-hal checks), or if it was
+    /// asked to already and is still rejoining.
     fn recover(&mut self) -> Result<(), Error> {
-        self.with(|can, _, _| can.request_bus_off_recovery());
+        self.with(|can, shared, _| {
+            if shared.bus_state == BusState::BusOff && !shared.recovering {
+                can.request_bus_off_recovery();
+                shared.recovering = true;
+            }
+        });
         Ok(())
     }
 }

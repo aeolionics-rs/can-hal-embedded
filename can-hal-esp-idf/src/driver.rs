@@ -29,9 +29,9 @@ use esp_idf_svc::hal::gpio::{InputPin, OutputPin};
 use esp_idf_svc::hal::task::queue::Queue;
 use esp_idf_svc::sys::{
     BaseType_t, ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT, ESP_OK, EspError, MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL, esp, esp_timer_get_time, heap_caps_aligned_alloc, heap_caps_free, twai_error_event_data_t, twai_error_state_t,
-    twai_error_state_t_TWAI_ERROR_ACTIVE, twai_event_callbacks_t, twai_frame_t, twai_mask_filter_config_t, twai_new_node_onchip, twai_node_config_mask_filter, twai_node_delete, twai_node_disable, twai_node_enable, twai_node_get_info,
-    twai_node_handle_t, twai_node_receive_from_isr, twai_node_record_t, twai_node_recover, twai_node_register_event_callbacks, twai_node_status_t, twai_node_transmit, twai_onchip_node_config_t, twai_rx_done_event_data_t,
-    twai_state_change_event_data_t, twai_tx_done_event_data_t, xQueueGenericSendFromISR,
+    twai_error_state_t_TWAI_ERROR_ACTIVE, twai_error_state_t_TWAI_ERROR_BUS_OFF, twai_event_callbacks_t, twai_frame_t, twai_mask_filter_config_t, twai_new_node_onchip, twai_node_config_mask_filter, twai_node_delete, twai_node_disable,
+    twai_node_enable, twai_node_get_info, twai_node_handle_t, twai_node_receive_from_isr, twai_node_record_t, twai_node_recover, twai_node_register_event_callbacks, twai_node_status_t, twai_node_transmit, twai_onchip_node_config_t,
+    twai_rx_done_event_data_t, twai_state_change_event_data_t, twai_tx_done_event_data_t, xQueueGenericSendFromISR,
 };
 
 use can_hal::{CanId, Filter};
@@ -308,6 +308,9 @@ struct Shared {
     /// ([`Twai::take_wake`]). A flag beside the marker, so that a reader that takes the marker
     /// without waiting leaves the wake for the next wait.
     woken: AtomicBool,
+    /// Recovery from bus-off was started, and the controller is still bus-off, as it reads
+    /// throughout the recovery: so that [`Twai::recover`] doesn't start it again.
+    recovering: AtomicBool,
 }
 
 /// A frame being transmitted. The driver reads it until transmission completes, from its
@@ -404,6 +407,7 @@ impl Twai {
             state: AtomicU32::new(twai_error_state_t_TWAI_ERROR_ACTIVE),
             state_changed: AtomicBool::new(false),
             woken: AtomicBool::new(false),
+            recovering: AtomicBool::new(false),
         });
         let tx = Internal::new(core::array::from_fn(|_| TxSlot {
             // SAFETY: a plain C struct for which all-zero is valid.
@@ -449,6 +453,7 @@ impl Twai {
             Ok(handle) => {
                 (node.handle, node.bitrate, node.mode) = (Some(handle), bitrate, mode);
                 self.shared.state.store(twai_error_state_t_TWAI_ERROR_ACTIVE, Ordering::Relaxed);
+                self.shared.recovering.store(false, Ordering::Relaxed);
                 #[cfg(esp_idf_soc_twai_fd_supported)]
                 if first {
                     chip::log_hardware();
@@ -799,11 +804,12 @@ impl Twai {
     }
 
     /// Starts recovery from bus-off: the controller rejoins the bus after seeing 129 × 11
-    /// recessive bits.
+    /// recessive bits. If it isn't bus-off, or its recovery has started, this does nothing: on
+    /// the FD controller, asking again could restart the recovery.
     ///
     /// # Errors
     ///
-    /// `ESP_ERR_INVALID_STATE` if it is stopped; else the driver's, as it isn't bus-off.
+    /// `ESP_ERR_INVALID_STATE` if it is stopped; else the driver's.
     ///
     /// # Panics
     ///
@@ -813,7 +819,18 @@ impl Twai {
         let Some(handle) = node.handle else {
             return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
         };
-        esp!(unsafe { twai_node_recover(handle) })
+        if self.shared.state.load(Ordering::Relaxed) != twai_error_state_t_TWAI_ERROR_BUS_OFF || self.shared.recovering.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match esp!(unsafe { twai_node_recover(handle) }) {
+            Ok(()) => {
+                self.shared.recovering.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            // The driver's own state says it isn't bus-off: it changed meanwhile.
+            Err(e) if e.code() == ESP_ERR_INVALID_STATE => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -1122,6 +1139,9 @@ unsafe extern "C" fn on_state_change(_handle: twai_node_handle_t, event: *const 
     // SAFETY: as in `on_rx_done`; `event` is valid for the call.
     let (shared, event) = unsafe { (&*(ctx as *const Shared), &*event) };
     shared.state.store(event.new_sta, Ordering::Relaxed);
+    if event.new_sta != twai_error_state_t_TWAI_ERROR_BUS_OFF {
+        shared.recovering.store(false, Ordering::Relaxed);
+    }
     shared.state_changed.store(true, Ordering::Relaxed);
     if !shared.take_room() {
         return false;
