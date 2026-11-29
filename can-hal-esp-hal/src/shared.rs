@@ -87,8 +87,8 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
 
     /// Frames the controller's receive buffer lost, full.
     pub(crate) fn overrun(&mut self) {
+        // Counted as dropped too.
         self.counts.overrun();
-        self.counts.dropped();
     }
 
     /// Queues the reports of the oldest transmissions, as far as they have
