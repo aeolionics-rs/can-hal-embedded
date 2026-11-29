@@ -32,8 +32,9 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
 - `esp32/`: `selftest` (on G26), `listen`, `abort`, `errata` and `busoff` (bus-off
   and `recover`, with no bus: TX G26, RX G27 not joined) for an M5Stack Core2 (the
   original, with an AXP192) with a CAN unit on its Grove port A (TX G32, RX
-  G33; `ESP_TWAI_TX`, `ESP_TWAI_RX` otherwise). Each first turns on the 5 V
-  the Core2's PMU gives the port, as M5Stack's M5Unified does.
+  G33; `ESP_TWAI_TX`, `ESP_TWAI_RX` otherwise). They set up the controller
+  only: a board that needs more (the Core2's PMU has to turn on the 5 V of
+  that port) is set up before they run.
 - `esp32c6/`: programs for an M5Stack NanoC6 with a CAN unit on its Grove
   port (TX GPIO2, RX GPIO1; `ESP_TWAI_TX`, `ESP_TWAI_RX` at build time
   otherwise): `selftest` runs both controllers at once, each on a pin of its
@@ -193,8 +194,7 @@ layout while the chips' PACs name the fields differently.
   on the S3; `abort` under another node's flood of higher-priority frames: of
   the 92 frames reported `Aborted(Confirmed)`, none went; of 108 reported
   `Unconfirmed`, 105 went; every frame not aborted was sent and reported
-  `Sent`. The Core2 draws about 525 mA from USB once the PMU is set up,
-  most of it charging its battery. `errata`, listening for a minute to a
+  `Sent`. `errata`, listening for a minute to a
   flood of one payload from a node that makes bus errors, with interrupts
   held off for 60 ms every 2 s from 30 s on to overrun the FIFO: before the
   resets, 746 of 54,754 frames were corrupt (their bytes rotated) and after
