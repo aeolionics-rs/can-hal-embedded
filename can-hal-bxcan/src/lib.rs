@@ -294,9 +294,10 @@ impl<C: Clock, const N: usize> Can<C, N> {
     /// Brings the controller up again as [`new`](Self::new) did, in
     /// initialisation mode with `config`, and forgets everything before:
     /// frames not finished (they are not reported), events not taken
-    /// (received frames among them) and frames waiting in the receive FIFOs.
-    /// Statistics carry on, and transmit identifiers keep counting, so none
-    /// from before can match a frame sent after.
+    /// (received frames among them), frames waiting in the receive FIFOs and
+    /// the filters set, which accept everything again. Statistics carry on,
+    /// and transmit identifiers keep counting, so none from before can match
+    /// a frame sent after.
     ///
     /// Only a reset of the peripheral clears the error counters (RM0091 gives
     /// the master reset bit only the `FMP` bits and `CAN_MCR`): for a start
@@ -312,7 +313,11 @@ impl<C: Clock, const N: usize> Can<C, N> {
         let r = self.registers();
         r.ier.write(0);
         initialize(r, config)?;
-        self.set_filter_banks(banks);
+        // Laid out afresh, whether or not their number changed: a reset of
+        // the peripheral, as advised above, clears the banks, leaving filter
+        // initialisation on and so reception off.
+        self.state.with(|inner| inner.filter_banks = banks);
+        lay_out_filters(r, banks);
         for fifo in &r.rfr {
             release_all(fifo);
         }
