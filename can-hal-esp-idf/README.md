@@ -14,7 +14,9 @@ than its buffer's length, so such a frame is handed over with the DLC alone, and
 
 - `Twai`: the controller. Received frames and word of each transmission finished come through one
   queue, filled by interrupt handlers in IRAM, so one thread receives and sends; frames go into
-  four transmit slots, a frame that fails is sent again, and a lost marker's slot is reclaimed.
+  four transmit slots, and a frame that fails is sent again. The queue keeps room for word of
+  every frame handed over: a frame received is dropped and counted rather than take it, and a
+  frame is refused rather than handed over without it. A stop tells of the frames it abandons.
   `wait` blocks until there is something to receive and leaves it there, for an executor to sleep
   on.
 - `ConfirmedChannel`: the controller as a confirmed channel of can-hal's frames (`ConfirmedTransmit`

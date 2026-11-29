@@ -22,7 +22,7 @@ pub mod executor;
 mod frame;
 
 pub use chip::TX_BUFFERS;
-pub use confirmed::{ChannelFrame, ConfirmedChannel, REPORT_LIMIT};
+pub use confirmed::{ChannelFrame, ConfirmedChannel};
 pub use driver::{Config, FILTERS, Mode, Received, State, Status, TX_SLOTS, TooManyFilters, Twai};
 pub use frame::{FD_BRS, FD_ESI, Frame, Kind, MAX_DATA_LEN};
 

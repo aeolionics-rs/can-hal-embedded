@@ -20,10 +20,12 @@
 //!   ESP32-S3 the controller reports an aborted frame as transmitted whether or not it went, so it
 //!   is reported [`Abort::Unconfirmed`]; the FD controller says, so there it is
 //!   [`Abort::Confirmed`], or [`Outcome::Sent`] if it went.
-//! - **A report lost** to a full receive queue: once a frame has gone unreported for the channel's
-//!   report limit, and the driver has finished with every frame, those outstanding are reported
-//!   [`Failure::Unconfirmed`]. A frame nobody acknowledges is retransmitted until somebody does,
-//!   and waits as long.
+//! - **Room for every report:** the receive queue keeps room for the report of every frame
+//!   outstanding, so none is lost: a frame received is dropped and counted rather than take it,
+//!   and a frame is refused ([`TryTransmitError::Full`]) rather than handed over without it. A
+//!   frame nobody acknowledges is retransmitted until somebody does, and is reported then.
+//! - **A stop** ([`Twai::stop`], or a restart) abandons the frames the controller has: each is
+//!   reported [`Failure::Unconfirmed`] (or, withdrawn, [`Abort::Unconfirmed`]), as it may have gone.
 //! - **The error state** is reported as [`Event::BusStateChanged`] when it changes, in its place
 //!   among the frames as near as the driver says: its warning level is error-active still.
 //! - **Its frames** are can-hal's: [`CanFrame`] for a classic bus, data and remote frames, each
@@ -81,19 +83,15 @@ impl ChannelFrame for can_hal::Frame {
     }
 }
 
-/// How long a frame may go unreported before the channel gives up on its report, unless set
-/// otherwise ([`ConfirmedChannel::with_report_limit`]): at 250 kbit/s a frame takes about half a
-/// millisecond, so this is long past any frame that went.
-pub const REPORT_LIMIT: Duration = Duration::from_secs(1);
-/// The longest a blocking receive sleeps on the queue before it looks at the frames outstanding.
+/// The longest a blocking receive sleeps on the queue before it looks again, for a change of
+/// error state whose wake found no room.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
-/// A frame handed over and not yet reported: its id, its transmit slot, when it was handed over,
-/// and whether its sender has asked for it back.
+/// A frame handed over and not yet reported: its id, its transmit slot, and whether its sender has
+/// asked for it back.
 struct Outstanding {
     id: TransmitId,
     slot: usize,
-    since: Instant,
     withdrawn: bool,
 }
 
@@ -118,11 +116,8 @@ pub struct ConfirmedChannel<F: ChannelFrame = CanFrame> {
     next_id: u32,
     /// Oldest first.
     outstanding: VecDeque<Outstanding>,
-    /// Reports owed, of frames given up on together, to come before anything else.
-    owed: VecDeque<(TransmitId, Outcome<Duration>)>,
     /// The error state last reported.
     state: BusState,
-    report_limit: Duration,
     frames: PhantomData<fn(F) -> F>,
 }
 
@@ -161,18 +156,9 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
             capacity,
             next_id: 0,
             outstanding: VecDeque::with_capacity(capacity),
-            owed: VecDeque::with_capacity(capacity),
             state: BusState::ErrorActive,
-            report_limit: REPORT_LIMIT,
             frames: PhantomData,
         }
-    }
-
-    /// The channel, giving up on a frame's report after `limit` rather than [`REPORT_LIMIT`].
-    #[must_use]
-    pub fn with_report_limit(mut self, limit: Duration) -> Self {
-        self.report_limit = limit;
-        self
     }
 
     /// The controller itself: to start, stop and wake it.
@@ -184,27 +170,16 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
     /// The next event, if there is one now.
     fn poll(&mut self) -> Polled<F> {
         loop {
-            if let Some((id, outcome)) = self.owed.pop_front() {
-                return Polled::Event(Event::Transmitted { id, outcome });
-            }
             let received = match self.twai.take() {
                 Some(Taken::Received(received)) => received,
                 // A wake comes when the error state changes, as well as from another thread.
                 Some(Taken::Woken) => return self.state_changed().map_or(Polled::Woken, Polled::Event),
-                None => {
-                    if let Some(event) = self.state_changed() {
-                        return Polled::Event(event);
-                    }
-                    self.give_up_if_lost();
-                    if self.owed.is_empty() {
-                        return Polled::Empty;
-                    }
-                    continue;
-                }
+                None => return self.state_changed().map_or(Polled::Empty, Polled::Event),
             };
             let event = match received {
                 Received::Frame { frame, at_us } => F::from_twai(&frame).map(|frame| Event::Received(Timestamped::new(frame, Duration::from_micros(at_us)))),
                 Received::TxDone { at_us, ok, slot } => self.done(slot, ok, at_us),
+                Received::Abandoned { slot } => self.abandoned(slot),
             };
             if let Some(event) = event {
                 return Polled::Event(event);
@@ -239,7 +214,6 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
             Outcome::Sent(Duration::from_micros(at_us))
         } else if self.outstanding.len() == 1 && self.twai.retry(slot).is_ok() {
             // Nothing behind it to overtake: it goes again, from the same slot.
-            self.outstanding[index].since = Instant::now();
             return None;
         } else {
             self.twai.release(slot);
@@ -249,20 +223,13 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
         Some(Event::Transmitted { id: outstanding.id, outcome })
     }
 
-    /// Gives up on the frames outstanding, owing their reports, if the oldest has gone unreported
-    /// for the report limit and the driver has finished with them all, or is stopped.
-    fn give_up_if_lost(&mut self) {
-        let Some(oldest) = self.outstanding.front() else { return };
-        if oldest.since.elapsed() <= self.report_limit {
-            return;
-        }
-        // Still sending (nobody acknowledging, say): the frames may yet be reported.
-        if !self.twai.reclaim() && self.twai.is_running() {
-            return;
-        }
-        for outstanding in self.outstanding.drain(..) {
-            self.owed.push_back((outstanding.id, Outcome::Failed(Failure::Unconfirmed)));
-        }
+    /// The controller was stopped with the frame from `slot` unfinished: its report, as it may
+    /// have gone (or none, if the slot's frame was already reported).
+    fn abandoned(&mut self, slot: usize) -> Option<Event<F, Duration>> {
+        let index = self.outstanding.iter().position(|outstanding| outstanding.slot == slot)?;
+        let outstanding = self.outstanding.remove(index)?;
+        let outcome = if outstanding.withdrawn { Outcome::Aborted(Abort::Unconfirmed) } else { Outcome::Failed(Failure::Unconfirmed) };
+        Some(Event::Transmitted { id: outstanding.id, outcome })
     }
 }
 
@@ -302,28 +269,25 @@ impl<F: ChannelFrame> ConfirmedTransmit<F> for ConfirmedChannel<F> {
 
     /// # Errors
     ///
-    /// [`TryTransmitError::Full`] with no room; otherwise the driver's, as it can't take the frame:
+    /// [`TryTransmitError::Full`] with no room: no slot free, or no room in the receive queue for
+    /// its report besides the frames waiting there; otherwise the driver's, as it can't take the frame:
     /// `ESP_ERR_INVALID_STATE` if the controller is stopped, or bus-off, say; `ESP_ERR_INVALID_ARG`
     /// for an FD frame with the bit rate switch set, or on a controller without CAN FD.
     fn try_transmit(&mut self, frame: &F) -> Result<TransmitId, TryTransmitError<EspError>> {
-        if self.outstanding.len() + self.owed.len() >= self.capacity {
+        if self.outstanding.len() >= self.capacity {
             return Err(TryTransmitError::Full);
         }
         let slot = (0..self.capacity).find(|slot| self.outstanding.iter().all(|outstanding| outstanding.slot != *slot)).ok_or(TryTransmitError::Full)?;
         match self.twai.send(&frame.to_twai(), slot) {
             Ok(()) => {}
-            // The driver hasn't finished with the slot, though its frame was reported.
+            // The driver hasn't finished with the slot, though its frame was reported, or the
+            // receive queue has no room for the report.
             Err(e) if e.code() == ESP_ERR_TIMEOUT => return Err(TryTransmitError::Full),
             Err(e) => return Err(TryTransmitError::Backend(e)),
         }
         let id = TransmitId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1);
-        self.outstanding.push_back(Outstanding {
-            id,
-            slot,
-            since: Instant::now(),
-            withdrawn: false,
-        });
+        self.outstanding.push_back(Outstanding { id, slot, withdrawn: false });
         Ok(id)
     }
 

@@ -6,8 +6,8 @@
 //! with the confirmed channel across it, on a live bus: a controller that starts stopped, a bitrate
 //! it can't run (which never reaches the bus), frames seen home before a restart, as a sender
 //! changing settings waits for their reports, and one left in the controller when it stops, which
-//! the channel gives up on rather than say it was sent. Sends a few frames of a proprietary PGN,
-//! ends listening, and parks.
+//! the channel reports unconfirmed at once rather than say it was sent. Sends a few frames of a
+//! proprietary PGN, ends listening, and parks.
 
 use std::sync::Arc;
 use std::thread;
@@ -22,8 +22,6 @@ const SENDS: u32 = 0x1CFF_F2F0;
 const BITRATE: u32 = 250_000;
 /// Too slow for the controller's clock: the driver refuses it before anything is enabled.
 const IMPOSSIBLE: u32 = 1;
-/// How long the channel waits to hear of a frame before giving up on it: short, for the last check.
-const REPORT_LIMIT: Duration = Duration::from_millis(300);
 
 /// The reports of the frames handed over, until there are `count`, or 2 s go by.
 fn reports(channel: &mut ConfirmedChannel, count: usize) -> anyhow::Result<Vec<(TransmitId, Outcome<Duration>)>> {
@@ -58,7 +56,7 @@ fn main() -> anyhow::Result<()> {
     check("stopped at first", !twai.status().running && twai.status().state.is_none());
     check("refuses a frame stopped", twai.send(&Frame::from(&frame), 0).is_err());
     twai.abort();
-    check("reclaim says no, stopped", !twai.reclaim());
+    check("retry refused, stopped", twai.retry(0).is_err());
     check("recovery refused, stopped", twai.recover().is_err());
 
     let result = twai.reconfigure(IMPOSSIBLE, Mode::ListenOnly);
@@ -77,7 +75,7 @@ fn main() -> anyhow::Result<()> {
     let result = twai.reconfigure(BITRATE, Mode::Normal);
     check("normal", result.is_ok() && twai.is_running_as(BITRATE, Mode::Normal));
 
-    let mut channel = ConfirmedChannel::new(twai.clone(), 3).with_report_limit(REPORT_LIMIT);
+    let mut channel = ConfirmedChannel::new(twai.clone(), 3);
     let handed: Vec<TransmitId> = (0..3).map(|_| channel.try_transmit(&frame)).collect::<Result<_, _>>().map_err(|e| anyhow::anyhow!("{e}"))?;
     // A sender changing settings waits for its frames' reports first.
     let seen = reports(&mut channel, 3)?;
@@ -89,7 +87,7 @@ fn main() -> anyhow::Result<()> {
     check("room after it", !matches!(channel.try_transmit(&frame), Err(TryTransmitError::Full)));
 
     twai.reconfigure(BITRATE, Mode::Normal)?;
-    let mut channel = ConfirmedChannel::new(twai.clone(), 1).with_report_limit(REPORT_LIMIT);
+    let mut channel = ConfirmedChannel::new(twai.clone(), 1);
     let left = channel.try_transmit(&frame).map_err(|e| anyhow::anyhow!("{e}"))?;
     // As if it never finished, as a frame nobody acknowledges doesn't.
     twai.stop();

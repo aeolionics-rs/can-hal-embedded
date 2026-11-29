@@ -10,6 +10,12 @@
 //! another for the controller: it waits in [`Twai::recv`], and hands frames over in
 //! [`Twai::send`], each into a transmit slot of its own until the controller is done with it.
 //! [`ConfirmedChannel`](crate::ConfirmedChannel) keeps the slots for it.
+//!
+//! The queue always keeps room for word of every transmission handed over: a frame received, a
+//! wake or a change of error state goes in only if there is room besides, and a frame received
+//! is dropped and counted rather than take it; a frame is refused rather than handed over
+//! without it. So each frame handed over gets its one word, even on a busy bus, and a frame the
+//! controller still has when it is stopped is told of then ([`Received::Abandoned`]).
 
 use core::ffi::c_void;
 use core::ops::{Deref, DerefMut};
@@ -24,8 +30,8 @@ use esp_idf_svc::hal::task::queue::Queue;
 use esp_idf_svc::sys::{
     BaseType_t, ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT, ESP_OK, EspError, MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL, esp, esp_timer_get_time, heap_caps_aligned_alloc, heap_caps_free, twai_error_event_data_t, twai_error_state_t,
     twai_error_state_t_TWAI_ERROR_ACTIVE, twai_event_callbacks_t, twai_frame_t, twai_mask_filter_config_t, twai_new_node_onchip, twai_node_config_mask_filter, twai_node_delete, twai_node_disable, twai_node_enable, twai_node_get_info,
-    twai_node_handle_t, twai_node_receive_from_isr, twai_node_record_t, twai_node_recover, twai_node_register_event_callbacks, twai_node_status_t, twai_node_transmit, twai_node_transmit_wait_all_done, twai_onchip_node_config_t,
-    twai_rx_done_event_data_t, twai_state_change_event_data_t, twai_tx_done_event_data_t, xQueueGenericSendFromISR,
+    twai_node_handle_t, twai_node_receive_from_isr, twai_node_record_t, twai_node_recover, twai_node_register_event_callbacks, twai_node_status_t, twai_node_transmit, twai_onchip_node_config_t, twai_rx_done_event_data_t,
+    twai_state_change_event_data_t, twai_tx_done_event_data_t, xQueueGenericSendFromISR,
 };
 
 use can_hal::{CanId, Filter};
@@ -39,10 +45,15 @@ use crate::frame::{FD_BRS, FD_ESI, Frame, Kind, MAX_DATA_LEN, fd_dlc_to_len};
 /// retransmitted until somebody does.
 const TX_RETRIES: i8 = -1;
 /// The ids of the markers put in the receive queue, wider than any CAN id, so never a frame's:
-/// [`Twai::wake`]'s, and the transmit-done interrupt's (with the time, in `dlc` whether the
-/// transmission succeeded, and in `data[0]` which slot it was).
+/// [`Twai::wake`]'s, and the transmit-done interrupt's (with the time, in `dlc` how the
+/// transmission ended, and in `data[0]` which slot it was).
 const WAKE_ID: u32 = u32::MAX;
 const TX_DONE_ID: u32 = u32::MAX - 1;
+/// How a transmission ended, in a transmit-done marker's `dlc`: without success, with, or
+/// abandoned by a stop.
+const TX_FAILED: u8 = 0;
+const TX_SENT: u8 = 1;
+const TX_ABANDONED: u8 = 2;
 /// Frames the controller is given at once: the driver's transmit queue is this deep, and each
 /// needs a slot of its own until it is sent. One slot left the controller idle between frames for
 /// the interrupt, queue and thread round trip, about a third of a frame's time.
@@ -105,7 +116,8 @@ fn filter_set(filters: &[Filter]) -> Result<Filters, TooManyFilters> {
 pub struct Config {
     /// How many received frames (and transmit-done markers) wait for the reader; each takes about
     /// 90 bytes of internal RAM. Make it long enough for the longest the reader may be away, at
-    /// the bus's full load: a 250 kbit/s bus carries about 2,000 frames a second.
+    /// the bus's full load: a 250 kbit/s bus carries about 2,000 frames a second. More than
+    /// [`TX_SLOTS`], as that much is kept for word of the frames handed over.
     pub rx_queue_len: usize,
     filters: Filters,
 }
@@ -161,6 +173,9 @@ pub enum Received {
     /// The controller finished the transmission from `slot` at `at_us`, with or without success.
     /// Without, the frame is still in the slot: [`Twai::retry`] sends it again.
     TxDone { at_us: u64, ok: bool, slot: usize },
+    /// The controller was stopped with the frame from `slot` not finished: it may have gone. The
+    /// slot is free.
+    Abandoned { slot: usize },
 }
 
 /// The controller's configuration, state and counts since it was created.
@@ -258,6 +273,9 @@ impl<T> Drop for Internal<T> {
 /// State shared with the interrupt handlers, in internal RAM.
 struct Shared {
     rx: Queue<RxFrame>,
+    /// Places in `rx` nobody has taken: its length less what is in it and the word owed of each
+    /// frame handed over ([`Shared::take_room`]).
+    room: AtomicUsize,
     rx_frames: AtomicU32,
     /// Frames handed to the driver, and those it finished with success.
     tx_frames: AtomicU32,
@@ -268,10 +286,12 @@ struct Shared {
     dropped_total: AtomicU32,
     tx_failed: AtomicU32,
     /// The transmit slots: where they are (for the interrupt to tell which finished), which hold a
-    /// frame the driver has, and which hold one it finished without success, to be sent again.
+    /// frame the driver has, which hold one it finished without success, to be sent again, and
+    /// which are owed word of their frame, with room for it kept in `rx`.
     slots: AtomicUsize,
     slot_busy: [AtomicBool; TX_SLOTS],
     slot_failed: [AtomicBool; TX_SLOTS],
+    slot_owed: [AtomicBool; TX_SLOTS],
     /// The driver's error events by kind, to set beside `tx_failed`: a transmission the driver
     /// gives up on should show up as one of them.
     arb_lost: AtomicU32,
@@ -303,6 +323,18 @@ struct Node {
     /// The filters each start sets.
     filters: Filters,
     tx: Internal<[TxSlot; TX_SLOTS]>,
+    /// When each slot's frame was handed over, in frames handed over, and how many have been: so
+    /// that a stop tells of the frames it abandons in that order.
+    handed: [u32; TX_SLOTS],
+    handed_count: u32,
+}
+
+impl Node {
+    /// Notes that the frame in `slot` is handed over now.
+    fn hand_over(&mut self, slot: usize) {
+        self.handed[slot] = self.handed_count;
+        self.handed_count = self.handed_count.wrapping_add(1);
+    }
 }
 
 // SAFETY: the handle is used only under the mutex, and each slot's `frame.buffer` only ever points
@@ -332,12 +364,19 @@ unsafe impl Sync for Twai {}
 
 impl Twai {
     /// The controller, stopped, on the pins driving the transceiver's TXD and reading its RXD.
+    ///
+    /// # Panics
+    ///
+    /// If [`Config::rx_queue_len`] isn't more than [`TX_SLOTS`]: there would be no room for a frame
+    /// received while every slot holds a frame.
     #[must_use]
     #[expect(clippy::needless_pass_by_value, reason = "taken, so that nothing else can have them")]
     pub fn new(tx: impl OutputPin + 'static, rx: impl InputPin + 'static, config: &Config) -> Self {
+        assert!(config.rx_queue_len > TX_SLOTS, "a receive queue of more than {TX_SLOTS}, not {}", config.rx_queue_len);
         let (tx_gpio, rx_gpio) = (i32::from(tx.pin()), i32::from(rx.pin()));
         let shared = Internal::new(Shared {
             rx: Queue::new(config.rx_queue_len),
+            room: AtomicUsize::new(config.rx_queue_len),
             rx_frames: AtomicU32::new(0),
             tx_frames: AtomicU32::new(0),
             tx_sent: AtomicU32::new(0),
@@ -347,6 +386,7 @@ impl Twai {
             slots: AtomicUsize::new(0),
             slot_busy: Default::default(),
             slot_failed: Default::default(),
+            slot_owed: Default::default(),
             arb_lost: AtomicU32::new(0),
             bit_err: AtomicU32::new(0),
             form_err: AtomicU32::new(0),
@@ -373,6 +413,8 @@ impl Twai {
                 mode: Mode::Normal,
                 filters: config.filters,
                 tx,
+                handed: [0; TX_SLOTS],
+                handed_count: 0,
             }),
         }
     }
@@ -432,7 +474,8 @@ impl Twai {
     }
 
     /// Stops the controller, if it is started. Frames already received stay queued; any frame in a
-    /// transmit slot is abandoned, and every slot is free again.
+    /// transmit slot is abandoned, and told of as [`Received::Abandoned`] after them, and every
+    /// slot is free again.
     ///
     /// # Panics
     ///
@@ -440,8 +483,18 @@ impl Twai {
     pub fn stop(&self) {
         let mut node = self.node.lock().unwrap();
         if let Some(handle) = node.handle.take() {
-            // Disabling aborts any transmission, so the slots are free again.
+            // Disabling aborts any transmission, so the slots are free again. The driver says
+            // nothing of the frames it had: word of them is given here, in the room kept for it,
+            // oldest first, as they were handed over.
             stop_node(handle);
+            let mut slots: [usize; TX_SLOTS] = core::array::from_fn(|slot| slot);
+            let age = |slot: &usize| node.handed_count.wrapping_sub(node.handed[*slot]);
+            slots.sort_unstable_by_key(|slot| core::cmp::Reverse(age(slot)));
+            for slot in slots {
+                if self.shared.slot_owed[slot].swap(false, Ordering::Relaxed) {
+                    let _ = self.shared.rx.send_back(RxFrame::tx_done(0, TX_ABANDONED, slot), 0);
+                }
+            }
         }
         self.free_slots();
     }
@@ -469,8 +522,7 @@ impl Twai {
 
     /// Restarts the controller at `bitrate` in `mode`, if it isn't already, at once (see
     /// [`stop`](Self::stop) and [`start`](Self::start)). A thread with frames on the way out waits
-    /// for their reports first, as a restart abandons any the controller still has; the confirmed
-    /// channel gives up on those after its report limit.
+    /// for their reports first, as a restart abandons any the controller still has.
     ///
     /// # Errors
     ///
@@ -491,29 +543,32 @@ impl Twai {
     /// on timeout, or when woken by [`wake`](Self::wake).
     #[must_use]
     pub fn recv(&self, timeout: Duration) -> Option<Received> {
-        let (rx, _) = self.shared.rx.recv_front(TickType::from(timeout).ticks())?;
-        match rx.id {
-            WAKE_ID => None,
-            TX_DONE_ID => Some(Received::TxDone {
-                at_us: rx.ts,
-                ok: rx.dlc != 0,
-                slot: rx.data[0].into(),
-            }),
-            _ => Some(Received::Frame { frame: rx.to_frame()?, at_us: rx.ts }),
+        match self.take_within(TickType::from(timeout).ticks())? {
+            Taken::Woken => None,
+            Taken::Received(received) => Some(received),
         }
     }
 
     /// What is next, without waiting, telling a [`wake`](Self::wake) from an empty queue, which
     /// [`recv`](Self::recv) can't: `None` if there is nothing.
     pub(crate) fn take(&self) -> Option<Taken> {
-        let (rx, _) = self.shared.rx.recv_front(0)?;
+        self.take_within(0)
+    }
+
+    /// What is next, waiting up to `ticks`; its place in the queue is free again.
+    fn take_within(&self, ticks: u32) -> Option<Taken> {
+        let (rx, _) = self.shared.rx.recv_front(ticks)?;
+        self.shared.give_room();
         Some(match rx.id {
             WAKE_ID => Taken::Woken,
-            TX_DONE_ID => Taken::Received(Received::TxDone {
-                at_us: rx.ts,
-                ok: rx.dlc != 0,
-                slot: rx.data[0].into(),
-            }),
+            TX_DONE_ID => {
+                let slot = rx.data[0].into();
+                Taken::Received(if rx.dlc == TX_ABANDONED {
+                    Received::Abandoned { slot }
+                } else {
+                    Received::TxDone { at_us: rx.ts, ok: rx.dlc == TX_SENT, slot }
+                })
+            }
             // Not a frame this crate can hold: nothing to say of it, but the reader looks round.
             _ => match rx.to_frame() {
                 Some(frame) => Taken::Received(Received::Frame { frame, at_us: rx.ts }),
@@ -533,8 +588,11 @@ impl Twai {
     /// Ends the reader's wait in [`recv`](Self::recv) early, with nothing: another thread has
     /// something for it to do.
     pub fn wake(&self) {
-        // Full: the reader has frames to wake it anyway.
-        let _ = self.shared.rx.send_back(RxFrame::wake(), 0);
+        // No room: the reader has frames to wake it anyway, as no more than TX_SLOTS places are
+        // kept.
+        if self.shared.take_room() && self.shared.rx.send_back(RxFrame::wake(), 0).is_err() {
+            self.shared.give_room();
+        }
     }
 
     /// Sends the frame in `slot` again if the driver finished it without success (it does, now and
@@ -543,19 +601,37 @@ impl Twai {
     ///
     /// # Errors
     ///
-    /// The driver's, as it can't take the frame.
+    /// `ESP_ERR_INVALID_STATE` if the controller is stopped, or the slot holds no frame that
+    /// failed (a stop freed it); `ESP_ERR_TIMEOUT` if there is no room for word of it; else the
+    /// driver's, as it can't take the frame. The slot is left as it was.
     ///
     /// # Panics
     ///
     /// If another thread panicked holding the controller.
     pub fn retry(&self, slot: usize) -> Result<(), EspError> {
-        let node = self.node.lock().unwrap();
-        if let Some(failed) = self.shared.slot_failed.get(slot)
-            && failed.swap(false, Ordering::Relaxed)
-            && let Some(handle) = node.handle
-        {
-            esp!(unsafe { twai_node_transmit(handle, &raw const node.tx[slot].frame, 0) })?;
+        let mut node = self.node.lock().unwrap();
+        let Some(handle) = node.handle else {
+            return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
+        };
+        let (Some(failed), Some(owed)) = (self.shared.slot_failed.get(slot), self.shared.slot_owed.get(slot)) else {
+            return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
+        };
+        if !failed.load(Ordering::Relaxed) {
+            return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
         }
+        if !self.shared.take_room() {
+            return Err(EspError::from_infallible::<ESP_ERR_TIMEOUT>());
+        }
+        // Owed and no longer failed before the driver has it: the interrupt may come at once.
+        owed.store(true, Ordering::Relaxed);
+        failed.store(false, Ordering::Relaxed);
+        if let Err(e) = esp!(unsafe { twai_node_transmit(handle, &raw const node.tx[slot].frame, 0) }) {
+            owed.store(false, Ordering::Relaxed);
+            failed.store(true, Ordering::Relaxed);
+            self.shared.give_room();
+            return Err(e);
+        }
+        node.hand_over(slot);
         Ok(())
     }
 
@@ -586,25 +662,6 @@ impl Twai {
         }
     }
 
-    /// Frees every slot if the driver has finished with them all: for a reader that has heard
-    /// nothing of a frame for too long (the marker lost to a full receive queue). Returns whether
-    /// it did; if not, a transmission is still going (nobody acknowledging it, say), or the
-    /// controller is stopped, and has nothing to say of them.
-    ///
-    /// # Panics
-    ///
-    /// If another thread panicked holding the controller.
-    #[must_use]
-    pub fn reclaim(&self) -> bool {
-        let node = self.node.lock().unwrap();
-        let Some(handle) = node.handle else { return false };
-        if unsafe { twai_node_transmit_wait_all_done(handle, 0) } != ESP_OK {
-            return false;
-        }
-        self.free_slots();
-        true
-    }
-
     fn free_slots(&self) {
         for (busy, failed) in self.shared.slot_busy.iter().zip(&self.shared.slot_failed) {
             busy.store(false, Ordering::Relaxed);
@@ -620,8 +677,9 @@ impl Twai {
     ///
     /// # Errors
     ///
-    /// `ESP_ERR_TIMEOUT` if the controller hasn't finished with the slot; `ESP_ERR_INVALID_STATE` if it
-    /// is stopped; else the driver's, as it can't take the frame (bus-off, say).
+    /// `ESP_ERR_TIMEOUT` if the controller hasn't finished with the slot, or the receive queue has
+    /// no room kept for word of the frame (frames waiting for the reader fill it); `ESP_ERR_INVALID_STATE`
+    /// if it is stopped; else the driver's, as it can't take the frame (bus-off, say).
     ///
     /// # Panics
     ///
@@ -631,7 +689,7 @@ impl Twai {
         let Some(handle) = node.handle else {
             return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
         };
-        if self.shared.slot_busy[index].load(Ordering::Relaxed) {
+        if self.shared.slot_busy[index].load(Ordering::Relaxed) || !self.shared.take_room() {
             return Err(EspError::from_infallible::<ESP_ERR_TIMEOUT>());
         }
         let slot = &mut node.tx[index];
@@ -651,12 +709,16 @@ impl Twai {
         // bytes from the buffer, 8 at most for a classic frame (ESP-IDF 6.1: `_node_queue_tx`,
         // `twai_hal_format_frame`).
         slot.frame.buffer_len = if frame.kind() == Kind::Data && frame.dlc() > 8 { 0 } else { frame.data().len() };
-        // Busy before the driver has it: the interrupt may free it at once.
+        // Busy and owed before the driver has it: the interrupt may free it at once.
         self.shared.slot_busy[index].store(true, Ordering::Relaxed);
+        self.shared.slot_owed[index].store(true, Ordering::Relaxed);
         if let Err(e) = esp!(unsafe { twai_node_transmit(handle, &raw const slot.frame, 0) }) {
             self.shared.slot_busy[index].store(false, Ordering::Relaxed);
+            self.shared.slot_owed[index].store(false, Ordering::Relaxed);
+            self.shared.give_room();
             return Err(e);
         }
+        node.hand_over(index);
         self.shared.tx_frames.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -725,6 +787,31 @@ impl Twai {
             return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
         };
         esp!(unsafe { twai_node_recover(handle) })
+    }
+}
+
+impl Shared {
+    /// Takes a place in the receive queue, if one is free besides those kept: for anything put in
+    /// it, or kept for word of a frame handed over. Inlined, and only atomics: the interrupt
+    /// handlers use it, and must not call into flash.
+    #[expect(clippy::inline_always, reason = "the interrupt handlers use it, and must not call into flash")]
+    #[inline(always)]
+    fn take_room(&self) -> bool {
+        let mut room = self.room.load(Ordering::Relaxed);
+        while room > 0 {
+            match self.room.compare_exchange_weak(room, room - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(now) => room = now,
+            }
+        }
+        false
+    }
+
+    /// Gives back a place taken: something was taken out of the queue, or never went in.
+    #[expect(clippy::inline_always, reason = "the interrupt handlers use it, and must not call into flash")]
+    #[inline(always)]
+    fn give_room(&self) {
+        self.room.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -841,18 +928,13 @@ impl RxFrame {
         }
     }
 
-    /// The marker that tells the reader the transmission from `slot` finished at `ts`, with or
-    /// without success. Inlined, as [`wake`](Self::wake) is.
+    /// The marker that tells the reader the transmission from `slot` ended at `ts`, `how`
+    /// ([`TX_SENT`], [`TX_FAILED`] or [`TX_ABANDONED`]). Inlined, as [`wake`](Self::wake) is.
     #[expect(clippy::inline_always, reason = "the interrupt handlers use it, and must not call into flash")]
     #[expect(clippy::cast_possible_truncation, reason = "a transmit slot's index, under TX_SLOTS")]
     #[inline(always)]
-    fn tx_done(ts: u64, ok: bool, slot: usize) -> Self {
-        let mut marker = RxFrame {
-            id: TX_DONE_ID,
-            dlc: ok.into(),
-            ts,
-            ..Self::wake()
-        };
+    fn tx_done(ts: u64, how: u8, slot: usize) -> Self {
+        let mut marker = RxFrame { id: TX_DONE_ID, dlc: how, ts, ..Self::wake() };
         marker.data[0] = slot as u8;
         marker
     }
@@ -923,7 +1005,10 @@ unsafe extern "C" fn on_rx_done(handle: twai_node_handle_t, _event: *const twai_
         rx.fd_flags |= FD_ESI;
     }
     shared.rx_frames.fetch_add(1, Ordering::Relaxed);
-    if let Some(woken) = queue_from_isr(shared, &rx) {
+    // Only into a place nobody has taken: the rest are kept for word of the frames handed over.
+    if shared.take_room()
+        && let Some(woken) = queue_from_isr(shared, &rx)
+    {
         woken
     } else {
         shared.dropped.fetch_add(1, Ordering::Relaxed);
@@ -932,8 +1017,9 @@ unsafe extern "C" fn on_rx_done(handle: twai_node_handle_t, _event: *const twai_
     }
 }
 
-/// Queues `frame` from an interrupt handler, returning whether that woke a higher-priority task,
-/// or `None` if the queue is full. FreeRTOS directly: it is in IRAM, where `Queue`'s generic
+/// Queues `frame` from an interrupt handler, into a place taken for it, returning whether that
+/// woke a higher-priority task, or `None` (and the place given back) if the queue is full, which
+/// it never is with a place taken. FreeRTOS directly: it is in IRAM, where `Queue`'s generic
 /// methods would be compiled into flash.
 #[inline(always)]
 fn queue_from_isr(shared: &Shared, frame: &RxFrame) -> Option<bool> {
@@ -941,13 +1027,17 @@ fn queue_from_isr(shared: &Shared, frame: &RxFrame) -> Option<bool> {
     let mut woken: BaseType_t = 0;
     // SAFETY: the queue holds `RxFrame`s, copied in from `frame`.
     let sent = unsafe { xQueueGenericSendFromISR(shared.rx.as_raw(), ptr::from_ref(frame).cast(), &raw mut woken, SEND_TO_BACK) };
-    (sent != 0).then_some(woken != 0)
+    if sent == 0 {
+        shared.give_room();
+        return None;
+    }
+    Some(woken != 0)
 }
 
 /// Called from the driver's interrupt when a transmission finishes: its slot is freed, or if it
 /// failed, counted and marked to be sent again. Either way the reader is told, with the time: the
-/// frame was on the bus then, and the slot is free for the next. Full: the reader has frames to
-/// wake it anyway, and reclaims the slots of frames it hears nothing of after a while.
+/// frame was on the bus then, and the slot is free for the next. The place for it was kept when
+/// the frame was handed over.
 #[unsafe(link_section = ".iram1.esp_twai_on_tx_done")]
 unsafe extern "C" fn on_tx_done(_handle: twai_node_handle_t, event: *const twai_tx_done_event_data_t, ctx: *mut c_void) -> bool {
     // SAFETY: as in `on_rx_done`; `event` is valid for the call.
@@ -956,6 +1046,7 @@ unsafe extern "C" fn on_tx_done(_handle: twai_node_handle_t, event: *const twai_
     let ts = unsafe { esp_timer_get_time() } as u64;
     let base = shared.slots.load(Ordering::Relaxed);
     let slot = (event.done_tx_frame as usize).wrapping_sub(base) / size_of::<TxSlot>();
+    let mut kept = false;
     if slot < TX_SLOTS {
         if event.is_tx_success {
             shared.slot_busy[slot].store(false, Ordering::Relaxed);
@@ -964,8 +1055,15 @@ unsafe extern "C" fn on_tx_done(_handle: twai_node_handle_t, event: *const twai_
             shared.tx_failed.fetch_add(1, Ordering::Relaxed);
             shared.slot_failed[slot].store(true, Ordering::Relaxed);
         }
+        kept = shared.slot_owed[slot].swap(false, Ordering::Relaxed);
     }
-    queue_from_isr(shared, &RxFrame::tx_done(ts, event.is_tx_success, slot)).unwrap_or(false)
+    // Not a frame of ours, or word of it already given (by a stop): nobody waits for it, and a
+    // stale word could be taken for that of the slot's next frame.
+    if !kept {
+        return false;
+    }
+    let how = if event.is_tx_success { TX_SENT } else { TX_FAILED };
+    queue_from_isr(shared, &RxFrame::tx_done(ts, how, slot)).unwrap_or(false)
 }
 
 /// Called from the driver's interrupt on a bus error or arbitration lost: counts each kind
@@ -990,12 +1088,16 @@ unsafe extern "C" fn on_error(_handle: twai_node_handle_t, event: *const twai_er
 
 /// Called from the driver's interrupt when the error state changes: noted, and the reader woken to
 /// see it, which it may otherwise not be for a long time (nothing comes once the controller is
-/// bus-off). Full: the reader has frames to wake it anyway.
+/// bus-off). No room: the reader has frames to wake it anyway, as no more than [`TX_SLOTS`] places
+/// are kept.
 #[unsafe(link_section = ".iram1.esp_twai_on_state_change")]
 unsafe extern "C" fn on_state_change(_handle: twai_node_handle_t, event: *const twai_state_change_event_data_t, ctx: *mut c_void) -> bool {
     // SAFETY: as in `on_rx_done`; `event` is valid for the call.
     let (shared, event) = unsafe { (&*(ctx as *const Shared), &*event) };
     shared.state.store(event.new_sta, Ordering::Relaxed);
     shared.state_changed.store(true, Ordering::Relaxed);
+    if !shared.take_room() {
+        return false;
+    }
     queue_from_isr(shared, &RxFrame::wake()).unwrap_or(false)
 }
