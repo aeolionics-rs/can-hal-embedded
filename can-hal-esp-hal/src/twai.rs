@@ -81,6 +81,8 @@ const STATUS_TX_COMPLETE: u32 = 1 << 3;
 const STATUS_TRANSMITTING: u32 = 1 << 5;
 /// The command register's clear-data-overrun bit, likewise.
 const COMMAND_CLEAR_OVERRUN: u32 = 1 << 3;
+/// The mode register's reset-mode bit, likewise.
+const MODE_RESET: u32 = 1;
 
 /// esp-hal's driver, as the channel holds it.
 pub type Driver = Twai<'static, Blocking>;
@@ -545,11 +547,28 @@ impl<C: Clock, const N: usize> Recover for Can<C, N> {
     type Error = Error;
 
     /// Starts the bus-off controller's recovery, after 128 runs of 11
-    /// recessive bits; does nothing if it isn't bus-off.
+    /// recessive bits. Going bus-off parks the controller in reset mode, and
+    /// leaving that starts the recovery; if it isn't bus-off, or has left
+    /// reset mode (its recovery is under way), this does nothing. (On an
+    /// ESP32, a second call of esp-hal's `initiate_recovery` during a recovery
+    /// was measured not to restart it either; this keeps the contract without
+    /// relying on that.)
     fn recover(&mut self) -> Result<(), Error> {
-        self.with(|twai, _, _| twai.initiate_recovery());
+        let controller = self.controller;
+        self.with(|twai, _, _| {
+            if starts_recovery(twai.is_bus_off(), regs!(controller).mode().read().bits()) {
+                twai.initiate_recovery();
+            }
+        });
         Ok(())
     }
+}
+
+/// Whether [`Recover::recover`] is to start recovery, by whether the
+/// controller is bus-off and its mode register: still in the reset mode going
+/// bus-off put it in.
+const fn starts_recovery(bus_off: bool, mode: u32) -> bool {
+    bus_off && mode & MODE_RESET != 0
 }
 
 impl<C: Clock, const N: usize> Statistics for Can<C, N> {
@@ -580,7 +599,7 @@ mod esp32 {
     use esp_hal::peripherals::{DPORT, TWAI0};
     use esp_hal::twai::EspTwaiFrame;
 
-    use super::{Driver, SLOT, SLOTS, STATUS_TX_BUFFER_FREE, Shared};
+    use super::{Driver, MODE_RESET, SLOT, SLOTS, STATUS_TX_BUFFER_FREE, Shared};
 
     /// The error capture's direction bit, set for an error while receiving,
     /// its type field's "other" value, and its segments of a frame's data
@@ -594,8 +613,6 @@ mod esp32 {
     const STATUS_OVERRUN: u32 = 1 << 1;
     /// The count of frames in the receive FIFO at which ESP-IDF resets.
     const FIFO_COUNT_LIMIT: u32 = 62;
-    /// The mode register's reset-mode bit.
-    const MODE_RESET: u32 = 1;
 
     /// Whether the receive FIFO has overrun since the controller was last reset.
     pub(super) fn overrun() -> bool {

@@ -29,7 +29,8 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
   that needs no bus and no transceiver: TX and RX on one pin (GPIO4, its
   halves taken with `split`) make a bus of one node, in self-test mode (S3, with self reception) or loopback
   self-test (C5).
-- `esp32/`: `selftest` (on G26), `listen`, `abort` and `errata` for an M5Stack Core2 (the
+- `esp32/`: `selftest` (on G26), `listen`, `abort`, `errata` and `busoff` (bus-off
+  and `recover`, with no bus: TX G26, RX G27 not joined) for an M5Stack Core2 (the
   original, with an AXP192) with a CAN unit on its Grove port A (TX G32, RX
   G33; `ESP_TWAI_TX`, `ESP_TWAI_RX` otherwise). Each first turns on the 5 V
   the Core2's PMU gives the port, as M5Stack's M5Unified does.

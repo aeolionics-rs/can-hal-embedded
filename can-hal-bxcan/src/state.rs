@@ -33,6 +33,10 @@ pub(crate) struct Inner<T, const N: usize> {
     pub(crate) outstanding: Outstanding<T>,
     pub(crate) next_id: u32,
     pub(crate) bus_state: BusState,
+    /// Whether recovery from bus-off was started and the controller is
+    /// still bus-off: its error state can't tell, as it reads bus-off
+    /// throughout the recovery.
+    pub(crate) recovering: bool,
     pub(crate) waker: Option<Waker>,
     pub(crate) counts: Counts,
     /// Whether bus errors are reported, and the latest not yet taken.
@@ -75,6 +79,7 @@ impl<C: Clock, const N: usize> State<C, N> {
                 outstanding: Outstanding::new(),
                 next_id: 0,
                 bus_state: BusState::ErrorActive,
+                recovering: false,
                 waker: None,
                 report_bus_errors: false,
                 filter_banks: 0,
@@ -259,6 +264,9 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         let warning = esr & ESR_EWGF != 0;
         self.warning.update(warning);
         let state = bus_state(esr);
+        if state != BusState::BusOff {
+            self.recovering = false;
+        }
         if state == self.bus_state {
             return;
         }

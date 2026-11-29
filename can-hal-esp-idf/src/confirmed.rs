@@ -363,10 +363,11 @@ impl<F: ChannelFrame> ReceiveEvents<F> for ConfirmedChannel<F> {
 impl<F: ChannelFrame> Recover for ConfirmedChannel<F> {
     type Error = EspError;
 
+    /// Does nothing if the controller isn't bus-off, or its recovery has started.
+    ///
     /// # Errors
     ///
-    /// `ESP_ERR_INVALID_STATE` if the controller is stopped; else the driver's, as it isn't
-    /// bus-off.
+    /// `ESP_ERR_INVALID_STATE` if the controller is stopped; else the driver's.
     fn recover(&mut self) -> Result<(), EspError> {
         self.twai.recover()
     }

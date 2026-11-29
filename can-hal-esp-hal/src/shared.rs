@@ -32,6 +32,10 @@ pub(crate) struct Shared<F, T, const N: usize, const SLOTS: usize> {
     pub(crate) withdrawn: Option<Abort>,
     /// A transmission aborted that may have gone, reported [`Abort::Unconfirmed`].
     unconfirmed: Option<TransmitId>,
+    /// The CAN FD controller only: recovery from bus-off was asked for, and
+    /// the controller is still bus-off, as it reads throughout the recovery.
+    #[cfg(feature = "canfd")]
+    pub(crate) recovering: bool,
 }
 
 impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
@@ -54,6 +58,8 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
             #[cfg(feature = "twai")]
             withdrawn: None,
             unconfirmed: None,
+            #[cfg(feature = "canfd")]
+            recovering: false,
         }
     }
 
@@ -141,6 +147,10 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
     /// The bus state now: a change is queued if there's room besides the
     /// reports owed, and is readable with `BusStatus` either way.
     pub(crate) fn set_bus_state(&mut self, state: BusState) {
+        #[cfg(feature = "canfd")]
+        if state != BusState::BusOff {
+            self.recovering = false;
+        }
         if state != self.bus_state {
             self.bus_state = state;
             if self.spare() {
