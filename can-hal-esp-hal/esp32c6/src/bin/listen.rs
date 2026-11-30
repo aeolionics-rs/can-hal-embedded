@@ -115,6 +115,7 @@ fn main() -> ! {
             }
             Some(Event::BusStateChanged(state)) => println!("bus state: {state:?}"),
             Some(Event::Transmitted { id, outcome }) => println!("transmitted {id:?}: {outcome:?} (in listen-only?)"),
+            Some(other) => println!("{other:?}"),
             None => {}
         }
         let elapsed = last.elapsed();

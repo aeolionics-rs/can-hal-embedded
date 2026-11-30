@@ -69,6 +69,7 @@ fn next_report(channel: &mut Channel, heard: &mut Heard) -> anyhow::Result<(Tran
                 Frame::Fd(_) => heard.fd += 1,
             },
             Some(Event::BusStateChanged(state)) => log::info!("the bus state is now {state:?}"),
+            Some(other) => log::info!("{other:?}"),
             None => {}
         }
     }

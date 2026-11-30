@@ -16,7 +16,7 @@
 use core::time::Duration;
 
 use can_hal::{CanFdFrame, CanFrame, CanId, ConfirmedTransmit, Frame, ReceiveEvents, Statistics};
-use can_hal_esp_hal::canfd::{Can, State};
+use can_hal_esp_hal::canfd::{Can, Options, State};
 use can_hal_esp_hal_c5::EspClock;
 use esp_backtrace as _;
 use esp_hal::canfd::{CanFd, Config, Mode};
@@ -39,7 +39,7 @@ fn main() -> ! {
     let (rx, tx) = unsafe { peripherals.GPIO4.split() };
     let config = Config::default().with_mode(Mode::LoopbackSelfTest).with_no_transceiver(true);
     let can = CanFd::new(peripherals.TWAI0, config).expect("the configuration fits").with_rx(rx).with_tx(tx);
-    let mut can = Can::new(can, &STATE, on_can).expect("the channel starts");
+    let mut can = Can::new(can, &STATE, on_can, Options::default()).expect("the channel starts");
     let capacity = ConfirmedTransmit::<Frame>::capacity(&can);
     println!("can-hal-esp-hal self-test, ESP32-C5 CAN FD, capacity {capacity}");
 

@@ -59,6 +59,7 @@ fn take(can: &mut Can<EspClock, 32>, own: CanId, tally: &mut Tally) {
             Event::Transmitted { outcome: Outcome::Sent(_), .. } => tally.sent += 1,
             Event::Transmitted { .. } => tally.not_sent += 1,
             Event::BusStateChanged(state) => println!("bus state: {state:?}"),
+            other => println!("  {other:?}"),
         }
     }
 }
@@ -72,6 +73,7 @@ fn take_self(can: &mut Can<EspClock, 16>, own: CanId, tally: &mut Tally) {
             Event::Transmitted { outcome: Outcome::Sent(_), .. } => tally.sent += 1,
             Event::Transmitted { .. } => tally.not_sent += 1,
             Event::BusStateChanged(state) => println!("self-test bus state: {state:?}"),
+            other => println!("  {other:?}"),
         }
     }
 }

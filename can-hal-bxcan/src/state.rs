@@ -8,14 +8,14 @@
 use core::cell::RefCell;
 use core::task::Waker;
 
-use can_hal::{BusState, CanFrame, Event, Timestamped, TransmitId};
+use can_hal::{BusErrorKind, BusState, CanFrame, Event, Timestamped, TransmitId};
 use critical_section::Mutex;
 
+use crate::Clock;
 use crate::frame::{self, Words};
 use crate::order::{MAILBOXES, Outstanding, outcome};
 use crate::registers::{ESR_BOFF, ESR_EPVF, ESR_EWGF, ESR_LEC_SHIFT, LEC_SOFTWARE, MSR_ERRI, RFR_FMP, RFR_FOVR, RFR_RFOM, RegisterBlock, Regs, tsr_abrq, tsr_alst, tsr_rqcp, tsr_terr, tsr_txok};
-use crate::{BusError, Clock, FailureCause};
-use can_common::ordering::Finished;
+use can_common::ordering::Cause;
 use can_common::queue::Queue;
 use can_common::{Counts, Warning};
 
@@ -39,23 +39,19 @@ pub(crate) struct Inner<T, const N: usize> {
     pub(crate) recovering: bool,
     pub(crate) waker: Option<Waker>,
     pub(crate) counts: Counts,
-    /// Whether bus errors are reported, and the latest not yet taken.
+    /// Whether bus errors are reported as events.
     pub(crate) report_bus_errors: bool,
     /// The filter banks in use.
     pub(crate) filter_banks: usize,
-    pub(crate) bus_error: Option<BusError>,
-    pub(crate) error_waker: Option<Waker>,
-    pub(crate) warning: Warning,
-    /// Why the latest transmissions given up failed, until taken; the
-    /// oldest is overwritten.
-    causes: [Option<(TransmitId, FailureCause)>; MAILBOXES],
-    next_cause: usize,
+    /// Whether an error counter is at the warning level, as last read and
+    /// as last reported.
+    warning: Warning,
 }
 
 /// Something that happened, with the bit-time stamp of its start of frame.
 #[derive(Clone)]
 enum Happening {
-    Finished { mailbox: u8, sent: bool, cause: Option<FailureCause> },
+    Finished { mailbox: u8, sent: bool, cause: Cause },
     Received(CanFrame),
 }
 
@@ -83,11 +79,7 @@ impl<C: Clock, const N: usize> State<C, N> {
                 waker: None,
                 report_bus_errors: false,
                 filter_banks: 0,
-                bus_error: None,
-                error_waker: None,
                 warning: Warning::new(),
-                causes: [None; MAILBOXES],
-                next_cause: 0,
                 counts: Counts::new(),
             })),
         }
@@ -131,13 +123,17 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             if tsr & tsr_rqcp(mailbox) != 0 {
                 r.tsr.write(tsr_rqcp(mailbox));
                 let time = (tx.tdtr.read() >> 16) as u16;
-                // The last attempt's failure, when it failed.
-                let cause = if tsr & tsr_alst(mailbox) != 0 {
-                    Some(FailureCause::LostArbitration)
+                // Why it ended unsent, if it did: bus-off, on which the
+                // channel aborts what is outstanding, or else the last
+                // attempt's failure.
+                let cause = if bus_state(r.esr.read()) == BusState::BusOff {
+                    Cause::BusOff
+                } else if tsr & tsr_alst(mailbox) != 0 {
+                    Cause::ArbitrationLost
                 } else if tsr & tsr_terr(mailbox) != 0 {
-                    Some(FailureCause::Error)
+                    Cause::BusError
                 } else {
-                    None
+                    Cause::Unknown
                 };
                 #[allow(clippy::cast_possible_truncation)] // three mailboxes
                 let finished = Happening::Finished {
@@ -198,11 +194,10 @@ impl<T: Clone, const N: usize> Inner<T, N> {
                     if sent {
                         self.counts.sent();
                     }
-                    if let Some(Finished { id, gave_up: true }) = self.outstanding.finish(mailbox, sent.then(|| now.clone()))
-                        && let Some(cause) = cause
-                    {
-                        self.causes[self.next_cause] = Some((id, cause));
-                        self.next_cause = (self.next_cause + 1) % MAILBOXES;
+                    if sent {
+                        self.outstanding.finish(mailbox, Some(now.clone()));
+                    } else {
+                        self.outstanding.give_up(mailbox, cause);
                     }
                     self.push_reports();
                 }
@@ -218,16 +213,15 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         if r.msr.read() & MSR_ERRI != 0 {
             r.msr.write(MSR_ERRI);
         }
-        // A bus error, when they are reported. The code is then marked as
-        // set by software, so that the next error shows as new.
-        if self.report_bus_errors
-            && let Some(error) = BusError::from_lec((r.esr.read() >> ESR_LEC_SHIFT) & 0b111)
-        {
+        // A bus error, counted, and reported when asked. The code is then
+        // marked as set by software, so that the next error shows as new.
+        if let Some(kind) = bus_error_kind((r.esr.read() >> ESR_LEC_SHIFT) & 0b111) {
             r.esr.write(LEC_SOFTWARE << ESR_LEC_SHIFT);
-            self.bus_error = Some(error);
             self.counts.bus_error();
-            if let Some(waker) = self.error_waker.take() {
-                waker.wake();
+            // Left out first when room is short: after the reports, a change
+            // of state or warning, and received frames.
+            if self.report_bus_errors && self.events.free() > self.outstanding.len() + 3 {
+                let _ = self.events.push(Event::BusError(kind));
             }
         }
         self.update_bus_state(r);
@@ -241,48 +235,58 @@ impl<T: Clone, const N: usize> Inner<T, N> {
                 self.counts.failed();
             }
             // There is always room: received frames leave space for every
-            // outstanding report and a change of bus state.
+            // outstanding report, a change of bus state and of warning.
             let _ = self.events.push(Event::Transmitted { id, outcome });
         }
     }
 
     fn push_received(&mut self, frame: CanFrame, now: &T) {
         self.counts.received();
-        if self.events.free() > self.outstanding.len() + 1 {
+        if self.events.free() > self.outstanding.len() + 2 {
             let _ = self.events.push(Event::Received(Timestamped::new(frame, now.clone())));
         } else {
             self.counts.dropped();
         }
     }
 
-    /// Reads the error state, queuing a change and waking
-    /// `next_warning_change` when the warning level changes. On going bus-off, the
-    /// controller would hold its transmissions until it recovers; they are
-    /// aborted instead, and so reported as given up.
+    /// Reads the error state, queuing a change of it or of the warning
+    /// level. On going bus-off, the controller would hold its transmissions
+    /// until it recovers; they are aborted instead, and so reported as given
+    /// up.
     pub(crate) fn update_bus_state(&mut self, r: &RegisterBlock) {
         let esr = r.esr.read();
-        let warning = esr & ESR_EWGF != 0;
-        self.warning.update(warning);
+        self.warning.update(esr & ESR_EWGF != 0);
         let state = bus_state(esr);
         if state != BusState::BusOff {
             self.recovering = false;
         }
-        if state == self.bus_state {
-            return;
-        }
-        self.bus_state = state;
-        if state == BusState::BusOff {
-            for mailbox in self.outstanding.unfinished() {
-                r.tsr.write(tsr_abrq(usize::from(mailbox)));
+        if state != self.bus_state {
+            self.bus_state = state;
+            if state == BusState::BusOff {
+                for mailbox in self.outstanding.unfinished() {
+                    r.tsr.write(tsr_abrq(usize::from(mailbox)));
+                }
             }
+            let _ = self.events.push(Event::BusStateChanged(state));
         }
-        let _ = self.events.push(Event::BusStateChanged(state));
+        self.report_warning();
     }
 
-    /// Why transmission `id` was given up, if noted and not yet taken.
-    pub(crate) fn take_cause(&mut self, id: TransmitId) -> Option<FailureCause> {
-        let slot = self.causes.iter_mut().find(|slot| slot.is_some_and(|(noted, _)| noted == id))?;
-        slot.take().map(|(_, cause)| cause)
+    /// Queues the warning level if it has changed since last reported, and
+    /// there is room for it beside the outstanding reports and a change of
+    /// state; otherwise it waits for the next look, merged with any change
+    /// meanwhile.
+    fn report_warning(&mut self) {
+        if self.events.free() > self.outstanding.len() + 1
+            && let Some(level) = self.warning.take_change()
+        {
+            let _ = self.events.push(Event::ErrorWarning(level));
+        }
+    }
+
+    /// Forgets the warning level, as after a reset, without reporting it.
+    pub(crate) fn forget_warning(&mut self) {
+        self.warning.forget();
     }
 
     pub(crate) fn take_id(&mut self) -> TransmitId {
@@ -290,6 +294,19 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         self.next_id = self.next_id.wrapping_add(1);
         id
     }
+}
+
+/// The bus error a last error code (ESR's LEC) stands for, if any.
+const fn bus_error_kind(lec: u32) -> Option<BusErrorKind> {
+    Some(match lec {
+        1 => BusErrorKind::Stuff,
+        2 => BusErrorKind::Form,
+        3 => BusErrorKind::Acknowledgement,
+        4 => BusErrorKind::BitRecessive,
+        5 => BusErrorKind::BitDominant,
+        6 => BusErrorKind::Crc,
+        _ => return None,
+    })
 }
 
 /// The bus state ESR describes.

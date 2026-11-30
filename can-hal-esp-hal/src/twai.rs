@@ -51,7 +51,8 @@ use core::cell::RefCell;
 use core::fmt;
 use core::time::Duration;
 
-use can_hal::{Abort, AbortError, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
+use can_common::ordering::Cause;
+use can_hal::{Abort, AbortError, BusErrorKind, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
 use critical_section::Mutex;
 use esp_hal::Blocking;
 use esp_hal::interrupt::InterruptHandler;
@@ -79,6 +80,9 @@ const ERROR_PASSIVE: u8 = 128;
 const STATUS_TX_BUFFER_FREE: u32 = 1 << 2;
 const STATUS_TX_COMPLETE: u32 = 1 << 3;
 const STATUS_TRANSMITTING: u32 = 1 << 5;
+/// The status register's error status: an error counter at the error warning
+/// limit (96 unless changed).
+const STATUS_ERROR_WARNING: u32 = 1 << 6;
 /// The command register's clear-data-overrun bit, likewise.
 const COMMAND_CLEAR_OVERRUN: u32 = 1 << 3;
 /// The mode register's reset-mode bit, likewise.
@@ -145,6 +149,10 @@ pub struct Options {
     /// its own frames too: for `TwaiMode::SelfTest`, where nothing else on the
     /// bus is needed.
     pub self_reception: bool,
+    /// Report each bus error as an [`Event::BusError`]. Off by default: on a
+    /// faulty bus there can be thousands a second. They are counted
+    /// ([`Statistics`]) either way.
+    pub bus_errors: bool,
 }
 
 impl Options {
@@ -152,6 +160,13 @@ impl Options {
     #[must_use]
     pub const fn with_self_reception(mut self, self_reception: bool) -> Self {
         self.self_reception = self_reception;
+        self
+    }
+
+    /// The same, reporting bus errors or not.
+    #[must_use]
+    pub const fn with_bus_errors(mut self, bus_errors: bool) -> Self {
+        self.bus_errors = bus_errors;
         self
     }
 }
@@ -190,7 +205,7 @@ impl<C: Clock, const N: usize> State<C, N> {
                 twai: None,
                 controller: Controller::Twai0,
                 shared: Shared::new(),
-                options: Options { self_reception: false },
+                options: Options { self_reception: false, bus_errors: false },
                 #[cfg(feature = "esp32")]
                 sending: None,
             })),
@@ -254,9 +269,9 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         #[cfg(feature = "esp32")]
         let mut spoiled = false;
         if int.bus_err_int_st().bit_is_set() {
-            shared.counts.bus_error();
             // Reading the capture arms it, and the interrupt, again.
             let capture = r.err_code_cap().read().bits();
+            shared.bus_error(bus_error_kind(capture));
             #[cfg(feature = "esp32")]
             {
                 spoiled = esp32::spoils_next_frame(capture);
@@ -284,8 +299,15 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             if let Some(abort) = shared.withdrawn.take() {
                 shared.finish_withdrawn(SLOT, abort);
             } else {
-                let sent = r.status().read().bits() & STATUS_TX_COMPLETE != 0;
-                let _ = shared.outstanding.finish(SLOT, sent.then(|| now.clone()));
+                // Not sent: going bus-off ends the transmission with this
+                // interrupt (seen on the ESP32), before the state is read.
+                let _ = if r.status().read().bits() & STATUS_TX_COMPLETE != 0 {
+                    shared.outstanding.finish(SLOT, Some(now.clone()))
+                } else if twai.is_bus_off() {
+                    shared.outstanding.give_up(SLOT, Cause::BusOff)
+                } else {
+                    shared.outstanding.finish(SLOT, None)
+                };
             }
         }
         // The ESP32's receive errata: the controller is reset, losing the
@@ -320,10 +342,29 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         let state = bus_state(twai);
         if state == BusState::BusOff {
             // Going bus-off ends the transmission, unsent.
-            let _ = shared.outstanding.finish(SLOT, None);
+            let _ = shared.outstanding.give_up(SLOT, Cause::BusOff);
         }
         shared.report();
         shared.set_bus_state(state);
+        shared.set_warning(r.status().read().bits() & STATUS_ERROR_WARNING != 0);
+    }
+}
+
+/// The kind of bus error an error capture (the SJA1000's ECC) describes: its
+/// type (bits 7-6: bit, form, stuff, other) and, for "other", the segment
+/// (bits 4-0) it came in, where the acknowledgement slot is a missing
+/// acknowledgement and the acknowledgement delimiter a CRC error.
+const fn bus_error_kind(capture: u32) -> BusErrorKind {
+    /// The segments of the acknowledgement slot and delimiter.
+    const SEGMENT_ACK_SLOT: u32 = 25;
+    const SEGMENT_ACK_DELIMITER: u32 = 27;
+    match ((capture >> 6) & 0b11, capture & 0x1F) {
+        (0b00, _) => BusErrorKind::Bit,
+        (0b01, _) => BusErrorKind::Form,
+        (0b10, _) => BusErrorKind::Stuff,
+        (_, SEGMENT_ACK_SLOT) => BusErrorKind::Acknowledgement,
+        (_, SEGMENT_ACK_DELIMITER) => BusErrorKind::Crc,
+        _ => BusErrorKind::Other,
     }
 }
 
@@ -394,6 +435,7 @@ impl<C: Clock, const N: usize> Can<C, N> {
             inner.twai = Some(twai);
             inner.controller = controller;
             inner.options = options;
+            inner.shared.report_bus_errors = options.bus_errors;
             enable_interrupts(controller, true);
             // Frames received before the interrupts were on raise none.
             inner.handle(&now);
