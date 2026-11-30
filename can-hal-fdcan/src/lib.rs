@@ -158,7 +158,10 @@ impl Config {
 
     /// The same, with `standard` and `extended` filter elements in use: the
     /// live filters [`Filterable`] can set, and how many elements the
-    /// controller scans per frame.
+    /// controller scans per frame. Each list holds at least one, up to
+    /// [`STANDARD_FILTERS`] and [`EXTENDED_FILTERS`]: a kind of identifier
+    /// with no list couldn't be rejected while filters of the other kind are
+    /// set.
     #[must_use]
     pub const fn with_filter_lists(mut self, standard: usize, extended: usize) -> Self {
         self.filter_lists = Some((standard, extended));
@@ -206,9 +209,9 @@ pub enum Error {
     /// ([`Config::with_filter_lists`]): none were applied, and the channel
     /// accepts everything.
     TooManyFilters,
-    /// Filter lists longer than the message RAM has room for
-    /// ([`STANDARD_FILTERS`], [`EXTENDED_FILTERS`]).
-    FilterListsTooLong,
+    /// Filter lists ([`Config::with_filter_lists`]) empty, or longer than the
+    /// message RAM has room for ([`STANDARD_FILTERS`], [`EXTENDED_FILTERS`]).
+    FilterListsOutOfRange,
 }
 
 impl fmt::Display for Error {
@@ -219,7 +222,7 @@ impl fmt::Display for Error {
             Self::StateInUse => "the state already serves a channel",
             Self::FdDisabled => "an FD frame on a classic channel",
             Self::TooManyFilters => "more filters than the filter list holds",
-            Self::FilterListsTooLong => "filter lists longer than the message RAM holds",
+            Self::FilterListsOutOfRange => "filter lists empty or longer than the message RAM holds",
         })
     }
 }
@@ -258,10 +261,10 @@ impl<C: Clock, const N: usize> Can<C, N> {
     ///
     /// # Errors
     ///
-    /// [`Error::FilterListsTooLong`] for filter lists longer than the message
-    /// RAM's, [`Error::InitTimeout`] if the controller doesn't enter
-    /// initialisation, and [`Error::StateInUse`] if `state` already serves a
-    /// channel.
+    /// [`Error::FilterListsOutOfRange`] for filter lists empty or longer than
+    /// the message RAM's, [`Error::InitTimeout`] if the controller doesn't
+    /// enter initialisation, and [`Error::StateInUse`] if `state` already
+    /// serves a channel.
     #[expect(clippy::needless_pass_by_value, reason = "taking the Peripheral is what makes the channel the controller's only user")]
     pub fn new(peripheral: Peripheral, state: &'static State<C, N>, config: Config) -> Result<Self, Error> {
         let Peripheral(regs) = peripheral;
@@ -328,9 +331,9 @@ impl<C: Clock, const N: usize> Can<C, N> {
     ///
     /// # Errors
     ///
-    /// [`Error::FilterListsTooLong`] for filter lists longer than the message
-    /// RAM's, [`Error::InitTimeout`] if the controller doesn't enter
-    /// initialisation.
+    /// [`Error::FilterListsOutOfRange`] for filter lists empty or longer than
+    /// the message RAM's, [`Error::InitTimeout`] if the controller doesn't
+    /// enter initialisation.
     pub fn reconfigure(&mut self, config: Config) -> Result<(), Error> {
         let lists = filter_lists(&config)?;
         self.stop()?;
@@ -361,9 +364,9 @@ impl<C: Clock, const N: usize> Can<C, N> {
     ///
     /// # Errors
     ///
-    /// [`Error::FilterListsTooLong`] for filter lists longer than the message
-    /// RAM's, [`Error::InitTimeout`] if the controller doesn't enter
-    /// initialisation.
+    /// [`Error::FilterListsOutOfRange`] for filter lists empty or longer than
+    /// the message RAM's, [`Error::InitTimeout`] if the controller doesn't
+    /// enter initialisation.
     pub fn reinitialize(&mut self, config: Config) -> Result<(), Error> {
         let lists = filter_lists(&config)?;
         let r = self.registers();
@@ -471,17 +474,18 @@ fn wait_for_init(r: &RegisterBlock, value: u32) -> Result<(), Error> {
 /// counter's is enabled only while it is needed.
 const INTERRUPTS: u32 = IR_TEFN | IR_RF0N | IR_RF0L | IR_TCF | IR_EW | IR_EP | IR_BO | IR_PEA | IR_PED;
 
-/// Writes `config` to the controller, which must be in initialisation, and
-/// clears its message RAM.
-/// The filter list lengths `config` asks for, checked against the RAM.
+/// The filter list lengths `config` asks for, each checked to be at least
+/// one and to fit the RAM.
 fn filter_lists(config: &Config) -> Result<(usize, usize), Error> {
     let lists = config.filter_lists.unwrap_or((STANDARD_FILTERS, EXTENDED_FILTERS));
-    if lists.0 > STANDARD_FILTERS || lists.1 > EXTENDED_FILTERS {
-        return Err(Error::FilterListsTooLong);
+    if !(1..=STANDARD_FILTERS).contains(&lists.0) || !(1..=EXTENDED_FILTERS).contains(&lists.1) {
+        return Err(Error::FilterListsOutOfRange);
     }
     Ok(lists)
 }
 
+/// Writes `config` to the controller, which must be in initialisation, and
+/// clears its message RAM.
 fn configure(r: &RegisterBlock, ram: &MessageRam, config: Config, lists: (usize, usize)) {
     r.cccr.modify(|cccr| cccr | CCCR_CCE);
     clear(ram);
@@ -514,13 +518,12 @@ fn configure(r: &RegisterBlock, ram: &MessageRam, config: Config, lists: (usize,
     // The filter lists at the lengths configured, frames matching none
     // rejected: with no filters set, each list's first element accepts
     // everything (see `accept_all`), so changing them never needs
-    // initialisation. A kind with no list isn't filtered: its frames are all
-    // accepted. FIFO 0 keeps the oldest when full.
+    // initialisation. Both lists have at least one element (see
+    // `filter_lists`), so neither kind goes unfiltered. FIFO 0 keeps the
+    // oldest when full.
     #[expect(clippy::cast_possible_truncation, reason = "at most 28")]
     let (standard, extended) = (lists.0 as u32, lists.1 as u32);
-    let standard_policy = if lists.0 > 0 { RXGFC_ANFS_REJECT } else { 0 };
-    let extended_policy = if lists.1 > 0 { RXGFC_ANFE_REJECT } else { 0 };
-    r.rxgfc.write((standard << RXGFC_LSS_SHIFT) | (extended << RXGFC_LSE_SHIFT) | standard_policy | extended_policy);
+    r.rxgfc.write((standard << RXGFC_LSS_SHIFT) | (extended << RXGFC_LSE_SHIFT) | RXGFC_ANFS_REJECT | RXGFC_ANFE_REJECT);
     // Stamps count bit times, and so does the timeout counter, which
     // single-shot frames need.
     r.tscc.write(TSCC_TSS_INTERNAL);
@@ -690,9 +693,8 @@ impl<C: Clock, const N: usize> ReceiveEvents<Frame> for Can<C, N> {
 /// configured ([`Config::with_filter_lists`]; by default all 28 standard and
 /// 8 extended); more of a kind is [`Error::TooManyFilters`], never a merge
 /// into something broader. A frame passes if it matches any filter, so with
-/// filters of one kind only, frames of the other kind are all rejected
-/// (unless that kind has no list, and so isn't filtered). Remote frames are
-/// filtered like data frames, FD frames like classic ones.
+/// filters of one kind only, frames of the other kind are all rejected.
+/// Remote frames are filtered like data frames, FD frames like classic ones.
 ///
 /// The lists change in message RAM while the channel runs, so the channel
 /// stays on the bus: frames arriving during the change meet the old filters

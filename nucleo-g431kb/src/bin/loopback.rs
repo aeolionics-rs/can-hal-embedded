@@ -14,9 +14,9 @@
 //! - Three frames are handed over at once, a fourth must find no room, and
 //!   an abort of the last is reported in its place in order.
 //! - Acceptance filters: one standard identifier, a masked range of extended
-//!   ones (FD frames too), too many refused, cleared, shorter lists from the
-//!   configuration (none for standard identifiers), lists longer than the
-//!   RAM refused.
+//!   ones (FD frames too), too many refused, cleared, lists empty or longer
+//!   than the RAM refused, shorter lists from the configuration (one
+//!   standard, two extended), both kinds still filtered.
 //! - Reconfigured as a classic channel, an FD frame is refused.
 //!
 //! On success the green LED (LD2) blinks slowly; on a failure, fast.
@@ -338,30 +338,44 @@ async fn filters(can: &mut Channel, config: Config) -> u32 {
     failures += filtered(can, &standard(0x124), true).await;
     failures += filtered(can, &extended(0x0BAD_CAFE), true).await;
 
-    // Shorter lists from the configuration: no standard list (standard
-    // frames all pass, a standard filter is refused), two extended.
-    if let Err(e) = can.reconfigure(config.with_filter_lists(0, 2)).and_then(|()| can.start()) {
-        error!("filters: lists (0, 2): {}", Debug2Format(&e));
+    // An empty list, or one longer than the RAM holds: refused, the channel
+    // as it was.
+    for lists in [(0, 2), (2, 0), (STANDARD_FILTERS + 1, 1), (1, EXTENDED_FILTERS + 1)] {
+        let refused = can.reconfigure(config.with_filter_lists(lists.0, lists.1));
+        if refused != Err(Error::FilterListsOutOfRange) {
+            error!("lists {}: {}", lists, Debug2Format(&refused));
+            failures += 1;
+        }
+    }
+
+    // Shorter lists from the configuration: one standard, two extended.
+    // Both kinds are filtered: with extended filters only, standard frames
+    // are all rejected.
+    if let Err(e) = can.reconfigure(config.with_filter_lists(1, 2)).and_then(|()| can.start()) {
+        error!("filters: lists (1, 2): {}", Debug2Format(&e));
         return failures + 1;
     }
     let _ = can.set_filters(&[Filter::new(CanId::new_extended(0x1234_5600).unwrap(), 0x1FFF_FF00)]);
     failures += filtered(can, &extended(0x1234_5678), true).await;
     failures += filtered(can, &extended(0x0BAD_CAFE), false).await;
+    failures += filtered(can, &standard(0x124), false).await;
+    // One of each kind fits.
+    let _ = can.set_filters(&[Filter::new(CanId::new_extended(0x1234_5600).unwrap(), 0x1FFF_FF00), Filter::new(CanId::new_standard(0x124).unwrap(), 0x7FF)]);
     failures += filtered(can, &standard(0x124), true).await;
+    failures += filtered(can, &standard(0x125), false).await;
     let three = [Filter::new(CanId::Extended(1), 0x1FFF_FFFF), Filter::new(CanId::Extended(2), 0x1FFF_FFFF), Filter::new(CanId::Extended(3), 0x1FFF_FFFF)];
-    for filters in [&three[..], &[Filter::new(CanId::Standard(5), 0x7FF)][..]] {
+    let two = [Filter::new(CanId::Standard(5), 0x7FF), Filter::new(CanId::Standard(6), 0x7FF)];
+    for filters in [&three[..], &two[..]] {
         let refused = can.set_filters(filters);
         if refused != Err(Error::TooManyFilters) {
-            error!("{} filter(s) with lists (0, 2): {}", filters.len(), Debug2Format(&refused));
+            error!("{} filter(s) with lists (1, 2): {}", filters.len(), Debug2Format(&refused));
             failures += 1;
         }
     }
-    // Longer than the RAM holds: refused, the channel as it was.
-    let refused = can.reconfigure(config.with_filter_lists(STANDARD_FILTERS + 1, 0));
-    if refused != Err(Error::FilterListsTooLong) {
-        error!("lists longer than the RAM: {}", Debug2Format(&refused));
-        failures += 1;
-    }
+    // Cleared: everything passes, both kinds.
+    let _ = can.clear_filters();
+    failures += filtered(can, &standard(0x125), true).await;
+    failures += filtered(can, &extended(0x0BAD_CAFE), true).await;
     // Back to the full lists for what follows.
     if can.reconfigure(config).and_then(|()| can.start()).is_err() {
         failures += 1;
