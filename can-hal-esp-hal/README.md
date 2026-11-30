@@ -43,6 +43,13 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
   self-test pin (`ESP_TWAI_SELFTEST_PIN`, as `selftest`), with a waker of its own
   that counts the interrupt's wakes: a wait with nothing queued is pending and dropped, one after a
   frame is woken by the interrupt and leaves the events to take, and `next_event` takes them.
+- `esp32/src/bin/wait.rs`: the same three checks on the ESP32, in self-test with self reception
+  on G26 (as `selftest`), then two aimed at the lost transmit interrupt (`INTR_LOST`), which the
+  wait looks for each time it is polled: 100,000 frames, each handed over once the one before is
+  reported, every event taken through the wait, which is polled once more if no wake comes in
+  100 ms. It counts the reports that came only then and those that never came, and how long the
+  reports took. The first run hears its frames back; the second, on a channel without self
+  reception, doesn't, so that only the transmit interrupt can wake the wait.
 - `esp32c6/`: programs for an M5Stack NanoC6 with a CAN unit on its Grove
   port (TX GPIO2, RX GPIO1; `ESP_TWAI_TX`, `ESP_TWAI_RX` at build time
   otherwise): `selftest` runs both controllers at once, each on a pin of its
@@ -263,8 +270,14 @@ layout while the chips' PACs name the fields differently.
 - **An abort that ends in failure** on the C5 (the frame had started, then
   hit its retransmission limit) is reported `Aborted(Confirmed)`, though the
   frame was on the bus.
-- **No async** (`AsyncReceiveEvents`) yet, nor a waker: the blocking
-  receives spin.
+- **The async wait on hardware:** `wait` passed on the S3 (an AtomS3 Lite, GPIO7, 3 of 3) and on
+  the ESP32 (the Core2, G26, 5 of 5, 2026-11-30). On the ESP32, each run of 100,000 frames had
+  every report through the wait, none lost and none that came only when the wait was polled
+  again: 216 to 314 µs from hand-over to report with self reception (one over 250 µs), 202 to
+  233 µs without, for a frame of at most 190 µs. So the lost interrupt never showed, and the
+  wait's check for it was never what ended a wait; with self reception, the frame heard back
+  raises a receive interrupt as the transmission ends, and the handler takes a frame outstanding
+  with the buffer free as sent either way.
 - **Bus-off on the S3** ends the outstanding frame as given up. Whether the
   controller really drops it, or sends it after recovery, isn't checked.
 - **esp-hal's own limits**: `canfd` isn't released, and both drivers are
