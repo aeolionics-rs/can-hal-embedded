@@ -49,6 +49,12 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
 - `esp32c5/src/bin/send.rs`: normal mode on that bus: per round, more
   frames than the buffers hold, the last taken aborted, the reports printed.
   Standard identifiers only (from 0x7A0).
+- `esp32c5/src/bin/fd_listen.rs`: listen-only on an FD bus at 500 kbit/s and
+  2 Mbit/s (87.5% and 75%), same pins, through a transceiver rated for it;
+  alternately a channel of classic frames, which must deliver the classic
+  frames and count each FD frame received and dropped, and one of `Frame`s,
+  the control, which must deliver both. Each burst from another node is
+  summarised a second after it ends.
 - `check.sh [esp32|esp32s3|esp32c5|esp32c6]`: lints the library for each chip
   named (all of them by default), then lints and builds that chip's programs.
   CI runs it for all four: the C5 and C6 with Rust 1.100, the ESP32 and S3
