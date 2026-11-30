@@ -21,6 +21,15 @@
 //! let mut can = Can::new(can, &STATE, on_can)?;
 //! ```
 //!
+//! # Frame type
+//!
+//! A channel carries the frame type of its [`State`] ([`ChannelFrame`]):
+//! [`Frame`], the default, for classic and FD frames, or [`CanFrame`] for
+//! classic frames only, whose events take less room. A channel of `Frame`s
+//! also transmits `CanFrame`s. A channel of `CanFrame`s on a controller
+//! configured for FD reads a bus that also carries FD frames: it receives
+//! them, as the protocol asks, and counts each as received and dropped.
+//!
 //! # Order
 //!
 //! The core has several transmit buffers and sends the armed one of highest
@@ -127,23 +136,32 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// A frame type a channel carries, by can-hal's conversions: [`Frame`],
+/// classic or FD, or [`CanFrame`], classic only. A frame received that
+/// doesn't convert (an FD frame, to a channel of `CanFrame`s) is dropped and
+/// counted.
+pub trait ChannelFrame: TryFrom<Frame> + Into<Frame> + Clone + Send + 'static {}
+
+impl<F: TryFrom<Frame> + Into<Frame> + Clone + Send + 'static> ChannelFrame for F {}
+
 /// The state a [`Can`] channel shares with its interrupt handler, with room
-/// for `N` events. Declare one per controller as a `static`, give it to
-/// [`Can::new`], and call [`on_interrupt`](Self::on_interrupt) from the
-/// controller's interrupt handler.
-pub struct State<C: Clock, const N: usize> {
-    inner: Mutex<RefCell<Inner<C::Instant, N>>>,
+/// for `N` events of frames `F` (see the module's Frame type). Declare one
+/// per controller as a `static`, give it to [`Can::new`], and call
+/// [`on_interrupt`](Self::on_interrupt) from the controller's interrupt
+/// handler.
+pub struct State<C: Clock, const N: usize, F: ChannelFrame = Frame> {
+    inner: Mutex<RefCell<Inner<C::Instant, N, F>>>,
 }
 
-struct Inner<T, const N: usize> {
+struct Inner<T, const N: usize, F> {
     can: Option<Driver>,
-    shared: Shared<Frame, T, N, SLOTS>,
+    shared: Shared<F, T, N, SLOTS>,
     capacity: usize,
     /// Who waits for an event ([`Can::ready`]).
     waker: Option<Waker>,
 }
 
-impl<C: Clock, const N: usize> State<C, N> {
+impl<C: Clock, const N: usize, F: ChannelFrame> State<C, N, F> {
     /// A state with no controller yet.
     ///
     /// # Panics
@@ -162,7 +180,7 @@ impl<C: Clock, const N: usize> State<C, N> {
         }
     }
 
-    fn with<R>(&self, f: impl FnOnce(&mut Inner<C::Instant, N>) -> R) -> R {
+    fn with<R>(&self, f: impl FnOnce(&mut Inner<C::Instant, N, F>) -> R) -> R {
         critical_section::with(|cs| f(&mut self.inner.borrow_ref_mut(cs)))
     }
 
@@ -182,13 +200,13 @@ impl<C: Clock, const N: usize> State<C, N> {
     }
 }
 
-impl<C: Clock, const N: usize> Default for State<C, N> {
+impl<C: Clock, const N: usize, F: ChannelFrame> Default for State<C, N, F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Clone, const N: usize> Inner<T, N> {
+impl<T: Clone, const N: usize, F: ChannelFrame> Inner<T, N, F> {
     /// Takes in whatever has happened, stamping it `now`.
     fn handle(&mut self, now: &T) {
         let Some(can) = self.can.as_mut() else { return };
@@ -209,7 +227,8 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         finish(can, shared, now);
         while can.rx_frame_count() > 0 {
             match can.receive() {
-                Ok(frame) => match decode(&frame) {
+                // An FD frame, on a channel of classic frames, is dropped.
+                Ok(frame) => match decode(&frame).and_then(|frame| F::try_from(frame).ok()) {
                     Some(frame) => shared.received(frame, now.clone()),
                     None => shared.dropped(),
                 },
@@ -235,7 +254,7 @@ const fn bus_error_kind(kind: hal::BusErrorKind) -> BusErrorKind {
 
 /// Takes in the transmissions that have finished, freeing their buffers,
 /// queues the reports now due, and raises the priorities of those left.
-fn finish<T: Clone, const N: usize>(can: &mut Driver, shared: &mut Shared<Frame, T, N, SLOTS>, now: &T) {
+fn finish<F, T: Clone, const N: usize>(can: &mut Driver, shared: &mut Shared<F, T, N, SLOTS>, now: &T) {
     let mut finished = [(0, false); SLOTS];
     let mut count = 0;
     for slot in shared.outstanding.unfinished() {
@@ -264,7 +283,7 @@ fn finish<T: Clone, const N: usize>(can: &mut Driver, shared: &mut Shared<Frame,
 
 /// Gives the unfinished transmissions priorities in the order they were
 /// handed over, the oldest the highest, raising them oldest first.
-fn prioritise<T, const N: usize>(can: &mut Driver, shared: &mut Shared<Frame, T, N, SLOTS>) {
+fn prioritise<F, T, const N: usize>(can: &mut Driver, shared: &mut Shared<F, T, N, SLOTS>) {
     for (rank, slot) in shared.outstanding.unfinished().enumerate() {
         can.set_tx_priority(slot, priority(rank));
     }
@@ -315,12 +334,13 @@ fn decode(frame: &hal::Frame) -> Option<Frame> {
     }
 }
 
-/// A CAN FD channel with confirmed transmission.
-pub struct Can<C: Clock + 'static, const N: usize> {
-    state: &'static State<C, N>,
+/// A CAN FD channel with confirmed transmission, of frames `F`
+/// ([`ChannelFrame`]), as its [`State`] holds them.
+pub struct Can<C: Clock + 'static, const N: usize, F: ChannelFrame = Frame> {
+    state: &'static State<C, N, F>,
 }
 
-impl<C: Clock, const N: usize> Can<C, N> {
+impl<C: Clock, const N: usize, F: ChannelFrame> Can<C, N, F> {
     /// Starts the controller and binds it to `state`, with `handler` (which
     /// calls [`State::on_interrupt`]) as its interrupt handler. Frames go on
     /// the bus in the order they are handed over, each retransmitted until it
@@ -332,7 +352,7 @@ impl<C: Clock, const N: usize> Can<C, N> {
     /// [`Error::StateInUse`] if `state` already serves a channel,
     /// [`Error::Config`] if the driver refuses the unlimited retransmission,
     /// and [`Error::Driver`] if the controller doesn't join the bus.
-    pub fn new(mut can: Driver, state: &'static State<C, N>, handler: InterruptHandler, options: Options) -> Result<Self, Error> {
+    pub fn new(mut can: Driver, state: &'static State<C, N, F>, handler: InterruptHandler, options: Options) -> Result<Self, Error> {
         if state.with(|inner| inner.can.is_some()) {
             return Err(Error::StateInUse);
         }
@@ -387,23 +407,23 @@ impl<C: Clock, const N: usize> Can<C, N> {
         .await;
     }
 
-    fn with<R>(&self, f: impl FnOnce(&mut Driver, &mut Shared<Frame, C::Instant, N, SLOTS>, usize) -> R) -> R {
+    fn with<R>(&self, f: impl FnOnce(&mut Driver, &mut Shared<F, C::Instant, N, SLOTS>, usize) -> R) -> R {
         self.state.with(|inner| {
             let capacity = inner.capacity;
             let can = inner.can.as_mut().expect("the channel holds the driver");
             f(can, &mut inner.shared, capacity)
         })
     }
-}
 
-impl<C: Clock, const N: usize> ConfirmedTransmit<Frame> for Can<C, N> {
-    type Error = Error;
-
-    fn capacity(&self) -> usize {
+    /// How many transmissions can be outstanding at once:
+    /// [`ConfirmedTransmit::capacity`] for either frame type.
+    fn room(&self) -> usize {
         self.state.with(|inner| inner.capacity)
     }
 
-    fn try_transmit(&mut self, frame: &Frame) -> Result<TransmitId, TryTransmitError<Error>> {
+    /// Hands `frame` to the controller: [`ConfirmedTransmit::try_transmit`]
+    /// for either frame type.
+    fn transmit(&mut self, frame: &Frame) -> Result<TransmitId, TryTransmitError<Error>> {
         let frame = encode(frame).ok_or(TryTransmitError::Backend(Error::InvalidFrame))?;
         let now = C::now();
         self.with(|can, shared, capacity| {
@@ -431,37 +451,57 @@ impl<C: Clock, const N: usize> ConfirmedTransmit<Frame> for Can<C, N> {
         })
     }
 
-    fn abort(&mut self, id: TransmitId) -> Result<(), AbortError<Error>> {
+    /// Asks the controller to withdraw transmission `id`:
+    /// [`ConfirmedTransmit::abort`] for either frame type.
+    fn cancel(&mut self, id: TransmitId) {
         self.with(|can, shared, _| {
             if let Some(slot) = shared.outstanding.request_abort(id) {
                 can.abort_transmit(slot);
             }
         });
+    }
+}
+
+impl<C: Clock, const N: usize, F: ChannelFrame> ConfirmedTransmit<F> for Can<C, N, F> {
+    type Error = Error;
+
+    fn capacity(&self) -> usize {
+        self.room()
+    }
+
+    fn try_transmit(&mut self, frame: &F) -> Result<TransmitId, TryTransmitError<Error>> {
+        self.transmit(&frame.clone().into())
+    }
+
+    fn abort(&mut self, id: TransmitId) -> Result<(), AbortError<Error>> {
+        self.cancel(id);
         Ok(())
     }
 }
 
-impl<C: Clock, const N: usize> ConfirmedTransmit<CanFrame> for Can<C, N> {
+/// A channel of [`Frame`]s sends classic frames too.
+impl<C: Clock, const N: usize> ConfirmedTransmit<CanFrame> for Can<C, N, Frame> {
     type Error = Error;
 
     fn capacity(&self) -> usize {
-        ConfirmedTransmit::<Frame>::capacity(self)
+        self.room()
     }
 
     fn try_transmit(&mut self, frame: &CanFrame) -> Result<TransmitId, TryTransmitError<Error>> {
-        ConfirmedTransmit::<Frame>::try_transmit(self, &Frame::Can(frame.clone()))
+        self.transmit(&Frame::Can(frame.clone()))
     }
 
     fn abort(&mut self, id: TransmitId) -> Result<(), AbortError<Error>> {
-        ConfirmedTransmit::<Frame>::abort(self, id)
+        self.cancel(id);
+        Ok(())
     }
 }
 
-impl<C: Clock, const N: usize> ReceiveEvents<Frame> for Can<C, N> {
+impl<C: Clock, const N: usize, F: ChannelFrame> ReceiveEvents<F> for Can<C, N, F> {
     type Error = Error;
     type Timestamp = C::Instant;
 
-    fn receive_event(&mut self) -> Result<Event<Frame, C::Instant>, Error> {
+    fn receive_event(&mut self) -> Result<Event<F, C::Instant>, Error> {
         loop {
             if let Some(event) = self.try_receive_event()? {
                 return Ok(event);
@@ -470,11 +510,11 @@ impl<C: Clock, const N: usize> ReceiveEvents<Frame> for Can<C, N> {
         }
     }
 
-    fn try_receive_event(&mut self) -> Result<Option<Event<Frame, C::Instant>>, Error> {
+    fn try_receive_event(&mut self) -> Result<Option<Event<F, C::Instant>>, Error> {
         Ok(self.with(|_, shared, _| shared.events.pop()))
     }
 
-    fn receive_event_timeout(&mut self, timeout: Duration) -> Result<Option<Event<Frame, C::Instant>>, Error> {
+    fn receive_event_timeout(&mut self, timeout: Duration) -> Result<Option<Event<F, C::Instant>>, Error> {
         let deadline = C::deadline(timeout);
         loop {
             if let Some(event) = self.try_receive_event()? {
@@ -497,7 +537,7 @@ impl<C: Clock, const N: usize> ReceiveEvents<Frame> for Can<C, N> {
 ///
 /// The filters change while the channel stays on the bus, one at a time:
 /// frames arriving meanwhile meet a mix of the old and the new.
-impl<C: Clock, const N: usize> Filterable for Can<C, N> {
+impl<C: Clock, const N: usize, F: ChannelFrame> Filterable for Can<C, N, F> {
     type Error = Error;
 
     fn set_filters(&mut self, filters: &[Filter]) -> Result<(), Error> {
@@ -540,7 +580,7 @@ fn mask_config(filter: &Filter) -> MaskFilterConfig {
     }
 }
 
-impl<C: Clock, const N: usize> BusStatus for Can<C, N> {
+impl<C: Clock, const N: usize, F: ChannelFrame> BusStatus for Can<C, N, F> {
     type Error = Error;
 
     fn bus_state(&self) -> Result<BusState, Error> {
@@ -557,7 +597,7 @@ impl<C: Clock, const N: usize> BusStatus for Can<C, N> {
     }
 }
 
-impl<C: Clock, const N: usize> Recover for Can<C, N> {
+impl<C: Clock, const N: usize, F: ChannelFrame> Recover for Can<C, N, F> {
     type Error = Error;
 
     /// Asks the bus-off controller to rejoin, after 128 runs of 11 recessive
@@ -574,7 +614,7 @@ impl<C: Clock, const N: usize> Recover for Can<C, N> {
     }
 }
 
-impl<C: Clock, const N: usize> Statistics for Can<C, N> {
+impl<C: Clock, const N: usize, F: ChannelFrame> Statistics for Can<C, N, F> {
     type Error = Error;
 
     fn statistics(&self) -> Result<BusStatistics, Error> {

@@ -36,7 +36,7 @@
 //! - **Its frames** are can-hal's: [`CanFrame`] for a classic bus, data and remote frames, each
 //!   with its DLC; or [`can_hal::Frame`] on a controller that has CAN FD (the ESP32-S31's), classic
 //!   or FD. A frame the channel's type can't carry (an FD frame, to a `CanFrame` channel) is passed
-//!   over. FD frames go at the nominal bitrate: the controller is started without a data-phase
+//!   over, and counted received and dropped ([`Statistics`]). FD frames go at the nominal bitrate: the controller is started without a data-phase
 //!   timing, and the driver refuses a frame with the bit rate switch set.
 
 use std::collections::VecDeque;
@@ -72,7 +72,7 @@ impl ChannelFrame for CanFrame {
         Frame::from(self)
     }
 
-    /// Data and remote frames; an FD frame is passed over.
+    /// Data and remote frames; an FD frame is passed over, and counted dropped.
     fn from_twai(frame: &Frame) -> Option<Self> {
         CanFrame::try_from(frame).ok()
     }
@@ -122,6 +122,9 @@ pub struct ConfirmedChannel<F: ChannelFrame = CanFrame> {
     /// Frames the driver counted sent that were withdrawn before they started (an ESP32-S3's
     /// abort), left out of the statistics.
     aborted_counted_sent: u64,
+    /// Frames received that `F` doesn't carry (an FD frame, on a channel of classic frames),
+    /// counted dropped.
+    passed_over: u64,
     frames: PhantomData<fn(F) -> F>,
 }
 
@@ -164,6 +167,7 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
             latest: State::Active,
             warning: false,
             aborted_counted_sent: 0,
+            passed_over: 0,
             frames: PhantomData,
         }
     }
@@ -191,7 +195,13 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
                 None => return self.state_changed(),
             };
             let event = match received {
-                Received::Frame { frame, at_us } => F::from_twai(&frame).map(|frame| Event::Received(Timestamped::new(frame, Duration::from_micros(at_us)))),
+                Received::Frame { frame, at_us } => {
+                    let frame = F::from_twai(&frame);
+                    if frame.is_none() {
+                        self.passed_over = self.passed_over.wrapping_add(1);
+                    }
+                    frame.map(|frame| Event::Received(Timestamped::new(frame, Duration::from_micros(at_us))))
+                }
                 Received::TxDone { at_us, ok, slot } => self.done(slot, ok, at_us),
                 Received::Abandoned { slot } => self.abandoned(slot),
                 Received::BusError(kind) => Some(Event::BusError(kind)),
@@ -433,7 +443,7 @@ impl<F: ChannelFrame> Statistics for ConfirmedChannel<F> {
         let mut statistics = BusStatistics::default();
         statistics.rx_frames = Some(status.rx_frames);
         statistics.tx_frames = Some(status.tx_sent.saturating_sub(self.aborted_counted_sent));
-        statistics.rx_dropped = Some(status.dropped);
+        statistics.rx_dropped = Some(status.dropped.wrapping_add(self.passed_over));
         statistics.rx_overruns = Some(status.overruns);
         statistics.arbitration_lost = Some(status.arbitration_lost);
         statistics.bus_errors = status.bus_errors;
