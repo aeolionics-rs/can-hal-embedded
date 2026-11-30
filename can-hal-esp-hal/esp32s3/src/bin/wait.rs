@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The TWAI channel's async wait ([`AsyncReceiveEvents`]) on an ESP32-S3, with
-//! no bus and no transceiver: TX and RX on GPIO7, self-test mode with self
-//! reception, as in `selftest`. A waker of its own counts how often the
+//! no bus and no transceiver: TX and RX on one pin, self-test mode with self
+//! reception, as in `selftest` and on its pin: GPIO4, or
+//! `ESP_TWAI_SELFTEST_PIN` at build time (7 on an `AtomS3` Lite, where GPIO4
+//! carries no frame). A waker of its own counts how often the
 //! interrupt handler wakes the waiting task, so no executor is needed. Prints
 //! each check as it passes or fails:
 //!
@@ -27,8 +29,9 @@ use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use can_hal::{AsyncReceiveEvents, CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents};
 use can_hal_esp_hal::twai::{Can, Controller, Options, State};
-use can_hal_esp_hal_s3::EspClock;
+use can_hal_esp_hal_s3::{EspClock, SELFTEST_PIN};
 use esp_backtrace as _;
+use esp_hal::gpio::AnyPin;
 use esp_hal::time::{Duration, Instant};
 use esp_hal::twai::{BaudRate, TwaiConfiguration, TwaiMode};
 use esp_println::println;
@@ -93,12 +96,12 @@ fn check(passed: &mut u32, total: &mut u32, what: &str, good: bool) {
 #[esp_hal::main]
 fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
-    // SAFETY: the pin's two halves, RX reading and TX driving, have one user
-    // each, the controller.
-    let (rx, tx) = unsafe { peripherals.GPIO7.split() };
+    // SAFETY: nothing else in this program uses the pin, and its two halves,
+    // RX reading and TX driving, have one user each, the controller.
+    let (rx, tx) = unsafe { AnyPin::steal(SELFTEST_PIN).split() };
     let config = TwaiConfiguration::new_no_transceiver(peripherals.TWAI0, rx, tx, BaudRate::B500K, TwaiMode::SelfTest);
     let mut can = Can::new(config, Controller::Twai0, &STATE, on_twai, Options::default().with_self_reception(true)).expect("the channel starts");
-    println!("can-hal-esp-hal async wait, ESP32-S3 TWAI, self-test on GPIO7");
+    println!("can-hal-esp-hal async wait, ESP32-S3 TWAI, self-test on GPIO{SELFTEST_PIN}");
     let (mut passed, mut total) = (0, 0);
     let waker = waker();
     let mut cx = Context::from_waker(&waker);

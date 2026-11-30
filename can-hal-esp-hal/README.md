@@ -26,9 +26,11 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
   features): `twai.rs` or `canfd.rs`, with `shared.rs` between them. Another
   chip with the classic TWAI is one more chip feature, once it has been run.
 - `esp32/`, `esp32s3/`, `esp32c6/`, `esp32c5/`: one workspace per chip, each with a self-test binary
-  that needs no bus and no transceiver: TX and RX on one pin (GPIO4, its
+  that needs no bus and no transceiver: TX and RX on one pin (GPIO4 unless said otherwise, its
   halves taken with `split`) make a bus of one node, in self-test mode (S3, with self reception) or loopback
-  self-test (C5).
+  self-test (C5). On the S3 the pin is `ESP_TWAI_SELFTEST_PIN` at build time, for `selftest` and
+  `wait`: 7 on an AtomS3 Lite, where GPIO4 carries no frame (most likely its IR LED driver holds the
+  line low).
 - `esp32/`: `selftest` (on G26), `listen`, `abort`, `errata`, `busoff` (bus-off
   and `recover`, with no bus: TX G26, RX G27 not joined) and `busoff_rec` (the
   same, with noise driven on RX), and `events` (also in `esp32s3/` and `esp32c5/`: the
@@ -37,8 +39,8 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
   G33; `ESP_TWAI_TX`, `ESP_TWAI_RX` otherwise). They set up the controller
   only: a board that needs more (the Core2's PMU has to turn on the 5 V of
   that port) is set up before they run.
-- `esp32s3/src/bin/wait.rs`: the async wait (`AsyncReceiveEvents`), in self-test on GPIO7
-  alone (free on an AtomS3 Lite, where GPIO4 doesn't carry a frame), with a waker of its own
+- `esp32s3/src/bin/wait.rs`: the async wait (`AsyncReceiveEvents`), in self-test on the S3's
+  self-test pin (`ESP_TWAI_SELFTEST_PIN`, as `selftest`), with a waker of its own
   that counts the interrupt's wakes: a wait with nothing queued is pending and dropped, one after a
   frame is woken by the interrupt and leaves the events to take, and `next_event` takes them.
 - `esp32c6/`: programs for an M5Stack NanoC6 with a CAN unit on its Grove

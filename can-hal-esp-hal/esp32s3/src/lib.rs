@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! What the S3's programs share: the clock they give the channel, and the
-//! bit timing of a classic bus at 250 kbit/s.
+//! What the S3's programs share: the clock they give the channel, the bit
+//! timing of a classic bus at 250 kbit/s, and the pin of the one-pin
+//! self-test.
 
 #![no_std]
 
@@ -42,3 +43,22 @@ pub const BAUD_250K: BaudRate = BaudRate::Custom(TimingConfig {
     tseg_2: 2,
     triple_sample: false,
 });
+
+/// The pin the one-pin self-test programs (`selftest`, `wait`) take for TX
+/// and RX both, open drain with its pull-up: `ESP_TWAI_SELFTEST_PIN` at build
+/// time, or GPIO4. It must have nothing on it that loads the line: on an
+/// `AtomS3` Lite GPIO4 carries no frame (the controller never starts one,
+/// most likely as the board's IR LED driver on that pin holds the line low),
+/// so build with `ESP_TWAI_SELFTEST_PIN=7` there.
+pub const SELFTEST_PIN: u8 = pin(option_env!("ESP_TWAI_SELFTEST_PIN"), 4);
+
+/// A pin number given at build time, or `default`.
+const fn pin(given: Option<&str>, default: u8) -> u8 {
+    match given {
+        Some(given) => match u8::from_str_radix(given, 10) {
+            Ok(pin) => pin,
+            Err(_) => panic!("ESP_TWAI_SELFTEST_PIN is a GPIO number"),
+        },
+        None => default,
+    }
+}
