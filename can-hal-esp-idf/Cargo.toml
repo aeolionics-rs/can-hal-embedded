@@ -12,7 +12,7 @@ description = "The ESP32's on-chip CAN controller (TWAI) on ESP-IDF's twai_node 
 
 [dependencies]
 # Our fork's `aeolionics` branch, for the confirmed-transmission traits, until upstream has them.
-can-hal = { version = "0.4.3", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs" }
+can-hal = { version = "0.4.3", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs", features = ["async"] }
 esp-idf-svc = "0.54"
 log = "0.4"
 

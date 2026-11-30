@@ -10,8 +10,9 @@
 //! [`ConfirmedTransmit`] and [`ReceiveEvents`] for [`CanFrame`], reporting each
 //! frame [`Sent`](can_hal::Outcome::Sent) once the controller says it was
 //! transmitted and acknowledged (bxCAN's TXOK), and interleaving those reports
-//! with the frames received in the order they started on the bus. It also
-//! implements [`BusStatus`], [`Recover`] and [`Statistics`].
+//! with the frames received in the order they started on the bus, and
+//! [`AsyncReceiveEvents`] to wait for them. It also implements [`BusStatus`],
+//! [`Recover`] and [`Statistics`].
 //!
 //! The crate drives the controller's registers itself and depends on no HAL:
 //! the application enables the controller's clock, sets up its pins, and
@@ -45,7 +46,7 @@ use core::future::poll_fn;
 use core::task::Poll;
 use core::time::Duration;
 
-use can_hal::{AbortError, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
+use can_hal::{AbortError, AsyncReceiveEvents, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
 
 pub use state::State;
 pub use timing::BitTiming;
@@ -200,8 +201,8 @@ const MODE_CHANGE_POLLS: u32 = 1_000_000;
 
 /// A bxCAN channel with confirmed transmission.
 ///
-/// Its events are read with [`ReceiveEvents`], or asynchronously with
-/// [`next_event`](Self::next_event).
+/// Its events are read with [`ReceiveEvents`], and waited for with
+/// [`AsyncReceiveEvents`].
 pub struct Can<C: Clock + 'static, const N: usize> {
     regs: Regs,
     state: &'static State<C, N>,
@@ -372,23 +373,6 @@ impl<C: Clock, const N: usize> Can<C, N> {
     #[must_use]
     pub fn is_synchronized(&self) -> bool {
         self.registers().msr.read() & MSR_INAK == 0
-    }
-
-    /// The next event, waiting for one.
-    pub async fn next_event(&self) -> Event<CanFrame, C::Instant> {
-        let regs = self.regs;
-        poll_fn(|cx| {
-            self.state.with(|inner| {
-                inner.update_bus_state(regs.get());
-                if let Some(event) = inner.events.pop() {
-                    Poll::Ready(event)
-                } else {
-                    inner.waker = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            })
-        })
-        .await
     }
 }
 
@@ -583,6 +567,32 @@ impl<C: Clock, const N: usize> ReceiveEvents<CanFrame> for Can<C, N> {
             }
             core::hint::spin_loop();
         }
+    }
+}
+
+impl<C: Clock, const N: usize> AsyncReceiveEvents<CanFrame> for Can<C, N> {
+    /// Looks at the bus state as [`try_receive_event`](ReceiveEvents::try_receive_event)
+    /// does, so a change of it is an event to wait for; the interrupt handler
+    /// wakes the wait.
+    ///
+    /// # Errors
+    ///
+    /// Never.
+    fn wait_event(&mut self) -> impl Future<Output = Result<(), Error>> + Send {
+        let (regs, state) = (self.regs, self.state);
+        poll_fn(move |cx| {
+            // The check and the waker in one critical section, which the
+            // interrupt handler's push can't come between.
+            state.with(|inner| {
+                inner.update_bus_state(regs.get());
+                if inner.events.is_empty() {
+                    inner.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            })
+        })
     }
 }
 

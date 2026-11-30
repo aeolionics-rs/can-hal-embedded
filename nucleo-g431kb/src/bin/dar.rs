@@ -42,7 +42,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use can_hal::{BusStatus, CanFrame, CanId, ConfirmedTransmit, Event, Failure, Outcome, SamplePoint};
+use can_hal::{AsyncReceiveEvents, BusStatus, CanFrame, CanId, ConfirmedTransmit, Event, Failure, Outcome, SamplePoint};
 use can_hal_fdcan::{BitTiming, Can, Clock, Config, Mode, Peripheral, State};
 use defmt::{Debug2Format, error, info, warn};
 use defmt_rtt as _;
@@ -267,7 +267,7 @@ async fn one_frame(can: &mut Channel, n: u16) -> bool {
         }
     };
     loop {
-        match with_timeout(REPORT_TIMEOUT, can.next_event()).await {
+        match with_timeout(REPORT_TIMEOUT, can.next_event()).await.map(Result::unwrap) {
             Ok(Event::Transmitted { id, outcome }) if id == tx => {
                 info!("frame {}: {} after {} us", n, Debug2Format(&outcome), start.elapsed().as_micros());
                 return outcome == Outcome::Failed(Failure::GaveUp);
@@ -295,7 +295,7 @@ async fn stop_after_failure(can: &mut Channel) -> bool {
     FDCAN1_IT0::unpend();
     // SAFETY: its handler is bound above.
     unsafe { FDCAN1_IT0::enable() };
-    match with_timeout(REPORT_TIMEOUT, can.next_event()).await {
+    match with_timeout(REPORT_TIMEOUT, can.next_event()).await.map(Result::unwrap) {
         Ok(Event::Transmitted { id, outcome }) if id == tx => {
             info!("stopped after a failure: {}", Debug2Format(&outcome));
             outcome == Outcome::Failed(Failure::GaveUp)

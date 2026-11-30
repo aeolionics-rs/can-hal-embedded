@@ -45,11 +45,13 @@
 //!   timing, and the driver refuses a frame with the bit rate switch set.
 
 use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use can_hal::{Abort, AbortError, BusState, BusStatistics, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Outcome, ReceiveEvents, Recover, Statistics, Timestamped, TransmitId, TryTransmitError};
+use can_hal::{Abort, AbortError, AsyncReceiveEvents, BusState, BusStatistics, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Outcome, ReceiveEvents, Recover, Statistics, Timestamped, TransmitId, TryTransmitError};
 use esp_idf_svc::sys::{ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT, EspError};
 
 use crate::driver::Taken;
@@ -130,6 +132,9 @@ pub struct ConfirmedChannel<F: ChannelFrame = CanFrame> {
     /// Frames received that `F` doesn't carry (an FD frame, on a channel of classic frames),
     /// counted dropped.
     passed_over: u64,
+    /// The event a [`wait_event`](AsyncReceiveEvents::wait_event) found, which the next read
+    /// returns: what the queue holds may turn out to be no event, so the wait takes it to see.
+    ready: Option<Event<F, Duration>>,
     frames: PhantomData<fn(F) -> F>,
 }
 
@@ -173,6 +178,7 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
             warning: false,
             aborted_counted_sent: 0,
             passed_over: 0,
+            ready: None,
             frames: PhantomData,
         }
     }
@@ -186,6 +192,10 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
     /// The next event, if there is one now. A marker only makes it look at the error state: a
     /// wake from another thread is left for the wait it is meant to end ([`Twai::take_wake`]).
     fn poll(&mut self) -> Option<Event<F, Duration>> {
+        // The event a wait found.
+        if let Some(event) = self.ready.take() {
+            return Some(event);
+        }
         // A change of warning level owed since a change of state was reported.
         if let Some(event) = self.warning_changed() {
             return Some(event);
@@ -410,6 +420,24 @@ impl<F: ChannelFrame> ReceiveEvents<F> for ConfirmedChannel<F> {
             }
             let _ = self.twai.wait(left.min(LOOK_EVERY));
         }
+    }
+}
+
+impl<F: ChannelFrame + Send> AsyncReceiveEvents<F> for ConfirmedChannel<F> {
+    /// Waits as a task on this crate's executor ([`block_on`](crate::executor::block_on)) can:
+    /// the future registers no waker, as the executor sleeps on the controller's queue, which is
+    /// what fills when an event comes. Under another executor it would never be woken.
+    ///
+    /// # Errors
+    ///
+    /// Never.
+    fn wait_event(&mut self) -> impl Future<Output = Result<(), EspError>> + Send {
+        poll_fn(|_| {
+            if self.ready.is_none() {
+                self.ready = self.poll();
+            }
+            if self.ready.is_some() { Poll::Ready(Ok(())) } else { Poll::Pending }
+        })
     }
 }
 

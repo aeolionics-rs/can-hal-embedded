@@ -65,7 +65,9 @@ use core::task::{Poll, Waker};
 use core::time::Duration;
 
 use can_common::ordering::Cause;
-use can_hal::{AbortError, BusErrorKind, BusState, BusStatistics, BusStatus, CanFdFrame, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, Frame, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
+use can_hal::{
+    AbortError, AsyncReceiveEvents, BusErrorKind, BusState, BusStatistics, BusStatus, CanFdFrame, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, Frame, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError,
+};
 use critical_section::Mutex;
 use esp_hal::Blocking;
 use esp_hal::canfd::{self as hal, CanFd, CanFdInterrupt, ErrorState, ExtendedId, Id, MAX_TX_PRIORITY, MaskFilter, MaskFilterConfig, StandardId, TxBufferState};
@@ -157,7 +159,7 @@ struct Inner<T, const N: usize, F> {
     can: Option<Driver>,
     shared: Shared<F, T, N, SLOTS>,
     capacity: usize,
-    /// Who waits for an event ([`Can::ready`]).
+    /// Who waits for an event ([`AsyncReceiveEvents::wait_event`]).
     waker: Option<Waker>,
 }
 
@@ -390,23 +392,6 @@ impl<C: Clock, const N: usize, F: ChannelFrame> Can<C, N, F> {
         })
     }
 
-    /// Waits until an event is waiting to be received, without taking it: for an
-    /// async reader, such as an executor's task that reads the channel through
-    /// a queue of its own.
-    pub async fn ready(&self) {
-        poll_fn(|cx| {
-            self.state.with(|inner| {
-                if inner.shared.events.is_empty() {
-                    inner.waker = Some(cx.waker().clone());
-                    Poll::Pending
-                } else {
-                    Poll::Ready(())
-                }
-            })
-        })
-        .await;
-    }
-
     fn with<R>(&self, f: impl FnOnce(&mut Driver, &mut Shared<F, C::Instant, N, SLOTS>, usize) -> R) -> R {
         self.state.with(|inner| {
             let capacity = inner.capacity;
@@ -525,6 +510,29 @@ impl<C: Clock, const N: usize, F: ChannelFrame> ReceiveEvents<F> for Can<C, N, F
             }
             core::hint::spin_loop();
         }
+    }
+}
+
+impl<C: Clock, const N: usize, F: ChannelFrame> AsyncReceiveEvents<F> for Can<C, N, F> {
+    /// The interrupt handler wakes the wait once it has queued an event.
+    ///
+    /// # Errors
+    ///
+    /// Never.
+    fn wait_event(&mut self) -> impl Future<Output = Result<(), Error>> + Send {
+        let state = self.state;
+        poll_fn(move |cx| {
+            // The check and the waker in one critical section, which the
+            // interrupt handler can't come between.
+            state.with(|inner| {
+                if inner.shared.events.is_empty() {
+                    inner.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            })
+        })
     }
 }
 
