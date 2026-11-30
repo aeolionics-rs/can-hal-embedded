@@ -36,8 +36,8 @@ release workflow regenerates the lockfile before it builds.
 - `can-hal-fdcan`: ST's FDCAN, the cut-down Bosch M_CAN (STM32G0, G4, H5, U5
   and others), classic CAN and CAN FD.
 - `nucleo-g431kb`: bench tests of the FDCAN driver on ST's NUCLEO-G431KB
-  (`cargo run-fdcan-loopback`; `cargo run-fdcan-dar` with a jumper from PA12
-  to PA11).
+  (`cargo run-fdcan-loopback`; `cargo run-fdcan-classic`, a channel of
+  classic frames; `cargo run-fdcan-dar` with a jumper from PA12 to PA11).
 - `disco-f072b`: bench tests of the bxCAN driver on ST's 32F072BDISCOVERY
   (`cargo run-bxcan-loopback`).
 - `can-hal-esp-hal`: the ESP32's controllers over esp-hal's drivers: the

@@ -11,25 +11,31 @@ use core::task::Waker;
 use can_hal::{BusErrorKind, BusState, Event, Frame, Timestamped, TransmitId};
 use critical_section::Mutex;
 
-use crate::Clock;
 use crate::frame::{self, Element};
 use crate::order::{MAILBOXES, Outstanding, outcome};
 use crate::registers::{self, IR_PEA, IR_PED, IR_RF0L, IR_TOO, PSR_BO, PSR_DLEC_SHIFT, PSR_EP, PSR_EW, PSR_LEC_SHIFT, RXFS_FFL_MASK, RXFS_FGI_SHIFT, RegisterBlock, Regs, TXEFS_EFFL_MASK, TXEFS_EFGI_SHIFT};
+use crate::{ChannelFrame, Clock};
 use can_common::ordering::Cause;
 use can_common::queue::Queue;
 use can_common::{Counts, Warning};
 
 /// The state a [`Can`](crate::Can) channel shares with its interrupt handler,
-/// with room for `N` events. Declare one per controller as a `static`, give it
-/// to [`Can::new`](crate::Can::new), and call [`on_interrupt`](Self::on_interrupt)
-/// from the controller's interrupt line 0 handler.
-pub struct State<C: Clock, const N: usize> {
-    inner: Mutex<RefCell<Inner<C::Instant, N>>>,
+/// with room for `N` events of frames `F`. Declare one per controller as a
+/// `static`, give it to [`Can::new`](crate::Can::new), and call
+/// [`on_interrupt`](Self::on_interrupt) from the controller's interrupt line 0
+/// handler.
+///
+/// `F` is the channel's frame type ([`ChannelFrame`]): [`Frame`], the default,
+/// for classic and FD frames, or [`CanFrame`](can_hal::CanFrame) for classic
+/// frames only, whose events take less room. A state of `CanFrame`s counts an
+/// FD frame it hears as received and dropped, and never queues it.
+pub struct State<C: Clock, const N: usize, F: ChannelFrame = Frame> {
+    inner: Mutex<RefCell<Inner<C::Instant, N, F>>>,
 }
 
-pub(crate) struct Inner<T, const N: usize> {
+pub(crate) struct Inner<T, const N: usize, F> {
     pub(crate) regs: Option<Regs>,
-    pub(crate) events: Queue<Event<Frame, T>, N>,
+    pub(crate) events: Queue<Event<F, T>, N>,
     pub(crate) outstanding: Outstanding<T>,
     pub(crate) next_id: u32,
     pub(crate) bus_state: BusState,
@@ -68,7 +74,7 @@ impl Happening {
 /// At most three Tx events and three frames in receive FIFO 0.
 const MAX_HAPPENINGS: usize = MAILBOXES + 3;
 
-impl<C: Clock, const N: usize> State<C, N> {
+impl<C: Clock, const N: usize, F: ChannelFrame> State<C, N, F> {
     /// A state with no controller yet.
     ///
     /// # Panics
@@ -96,7 +102,7 @@ impl<C: Clock, const N: usize> State<C, N> {
         }
     }
 
-    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Inner<C::Instant, N>) -> R) -> R {
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Inner<C::Instant, N, F>) -> R) -> R {
         critical_section::with(|cs| f(&mut self.inner.borrow_ref_mut(cs)))
     }
 
@@ -112,13 +118,13 @@ impl<C: Clock, const N: usize> State<C, N> {
     }
 }
 
-impl<C: Clock, const N: usize> Default for State<C, N> {
+impl<C: Clock, const N: usize, F: ChannelFrame> Default for State<C, N, F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Clone, const N: usize> Inner<T, N> {
+impl<T: Clone, const N: usize, F: ChannelFrame> Inner<T, N, F> {
     /// Takes in everything the controller has finished: Tx events, received
     /// frames and transmissions cancelled or given up, then the error state.
     /// Called from the interrupt handler, and before a transmit buffer is
@@ -252,7 +258,7 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         }
     }
 
-    fn unfinished_mailboxes(&mut self) -> impl Iterator<Item = u8> + use<T, N> {
+    fn unfinished_mailboxes(&mut self) -> impl Iterator<Item = u8> + use<T, N, F> {
         let mut mailboxes = [None; MAILBOXES];
         for (slot, mailbox) in mailboxes.iter_mut().zip(self.outstanding.unfinished()) {
             *slot = Some(mailbox);
@@ -273,8 +279,15 @@ impl<T: Clone, const N: usize> Inner<T, N> {
         }
     }
 
+    /// Queues a frame received, if the channel's frame type carries it and
+    /// there is room for it beside the reports owed. A frame not queued is
+    /// counted dropped.
     fn push_received(&mut self, frame: Frame, now: &T) {
         self.counts.received();
+        let Ok(frame) = F::try_from(frame) else {
+            self.counts.dropped();
+            return;
+        };
         if self.events.free() > self.outstanding.len() + 2 {
             let _ = self.events.push(Event::Received(Timestamped::new(frame, now.clone())));
         } else {
@@ -384,5 +397,71 @@ pub(crate) const fn bus_state(psr: u32) -> BusState {
         BusState::ErrorPassive
     } else {
         BusState::ErrorActive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use can_hal::{CanFdFrame, CanFrame, CanId, Event, Frame};
+
+    use super::State;
+    use crate::{ChannelFrame, Clock};
+
+    struct Never;
+
+    impl Clock for Never {
+        type Instant = u32;
+        fn now() -> u32 {
+            0
+        }
+        fn deadline(_: Duration) -> u32 {
+            0
+        }
+        fn has_passed(_: &u32) -> bool {
+            true
+        }
+    }
+
+    fn classic() -> Frame {
+        Frame::Can(CanFrame::new(CanId::new_standard(0x123).unwrap(), &[1, 2, 3]).unwrap())
+    }
+
+    fn fd() -> Frame {
+        Frame::Fd(CanFdFrame::new(CanId::new_standard(0x124).unwrap(), &[0; 12], true, false).unwrap())
+    }
+
+    /// Receives `frames` into a fresh state of `F`s, and returns what it
+    /// queued and its received and dropped counts.
+    fn receive<F: ChannelFrame + Clone>(frames: &[Frame]) -> (std::vec::Vec<F>, u64, u64) {
+        let state: State<Never, 8, F> = State::new();
+        state.with(|inner| {
+            for frame in frames {
+                inner.push_received(frame.clone(), &0);
+            }
+            let mut queued = std::vec::Vec::new();
+            while let Some(event) = inner.events.pop() {
+                if let Event::Received(frame) = event {
+                    queued.push(frame.frame().clone());
+                }
+            }
+            (queued, inner.counts.rx_frames, inner.counts.rx_dropped)
+        })
+    }
+
+    #[test]
+    fn a_channel_of_frames_queues_both_kinds() {
+        let (queued, received, dropped) = receive::<Frame>(&[classic(), fd(), classic()]);
+        assert_eq!(queued, [classic(), fd(), classic()]);
+        assert_eq!((received, dropped), (3, 0));
+    }
+
+    #[test]
+    fn a_classic_channel_counts_an_fd_frame_received_and_dropped() {
+        let (queued, received, dropped) = receive::<CanFrame>(&[classic(), fd(), classic()]);
+        let Frame::Can(expected) = classic() else { unreachable!() };
+        assert_eq!(queued, [expected.clone(), expected]);
+        assert_eq!((received, dropped), (3, 1));
     }
 }
