@@ -82,7 +82,11 @@ jobs:
       - name: Access to private dependencies
         if: ${{ env.DEPS_TOKEN != '' }}
         run: git config --global url."https://x-access-token:${DEPS_TOKEN}@github.com/aeolionics-rs/".insteadOf "https://github.com/aeolionics-rs/"
+      # espup queries GitHub's API for the release; unauthenticated, the
+      # shared runners' limit runs out. v1.7.0 doesn't pass the token itself.
       - uses: esp-rs/xtensa-toolchain@v1.7.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           version: 1.97.0.0
           buildtargets: esp32,esp32s3
@@ -100,7 +104,10 @@ jobs:
       - name: Access to private dependencies
         if: ${{ env.DEPS_TOKEN != '' }}
         run: git config --global url."https://x-access-token:${DEPS_TOKEN}@github.com/aeolionics-rs/".insteadOf "https://github.com/aeolionics-rs/"
+      # The token as in the xtensa job.
       - uses: esp-rs/xtensa-toolchain@v1.7.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           version: 1.97.0.0
           buildtargets: esp32s3
