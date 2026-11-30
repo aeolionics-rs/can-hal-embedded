@@ -37,6 +37,10 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
   G33; `ESP_TWAI_TX`, `ESP_TWAI_RX` otherwise). They set up the controller
   only: a board that needs more (the Core2's PMU has to turn on the 5 V of
   that port) is set up before they run.
+- `esp32s3/src/bin/wait.rs`: the async wait (`AsyncReceiveEvents`), in self-test on GPIO7
+  alone (free on an AtomS3 Lite, where GPIO4 doesn't carry a frame), with a waker of its own
+  that counts the interrupt's wakes: a wait with nothing queued is pending and dropped, one after a
+  frame is woken by the interrupt and leaves the events to take, and `next_event` takes them.
 - `esp32c6/`: programs for an M5Stack NanoC6 with a CAN unit on its Grove
   port (TX GPIO2, RX GPIO1; `ESP_TWAI_TX`, `ESP_TWAI_RX` at build time
   otherwise): `selftest` runs both controllers at once, each on a pin of its

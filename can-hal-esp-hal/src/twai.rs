@@ -49,10 +49,12 @@
 
 use core::cell::RefCell;
 use core::fmt;
+use core::future::poll_fn;
+use core::task::{Poll, Waker};
 use core::time::Duration;
 
 use can_common::ordering::Cause;
-use can_hal::{Abort, AbortError, BusErrorKind, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
+use can_hal::{Abort, AbortError, AsyncReceiveEvents, BusErrorKind, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
 use critical_section::Mutex;
 use esp_hal::Blocking;
 use esp_hal::interrupt::InterruptHandler;
@@ -189,6 +191,8 @@ struct Inner<T, const N: usize> {
     /// reset of the controller cancels it ([`esp32::reset`]).
     #[cfg(feature = "esp32")]
     sending: Option<EspTwaiFrame>,
+    /// Who waits for an event ([`AsyncReceiveEvents::wait_event`]).
+    waker: Option<Waker>,
 }
 
 impl<C: Clock, const N: usize> State<C, N> {
@@ -208,6 +212,7 @@ impl<C: Clock, const N: usize> State<C, N> {
                 options: Options { self_reception: false, bus_errors: false },
                 #[cfg(feature = "esp32")]
                 sending: None,
+                waker: None,
             })),
         }
     }
@@ -221,7 +226,14 @@ impl<C: Clock, const N: usize> State<C, N> {
     /// error state. Call it from the controller's interrupt handler.
     pub fn on_interrupt(&self) {
         let now = C::now();
-        self.with(|inner| inner.handle(&now));
+        self.with(|inner| {
+            inner.handle(&now);
+            if !inner.shared.events.is_empty()
+                && let Some(waker) = inner.waker.take()
+            {
+                waker.wake();
+            }
+        });
     }
 }
 
@@ -567,6 +579,37 @@ impl<C: Clock, const N: usize> ReceiveEvents<CanFrame> for Can<C, N> {
             }
             core::hint::spin_loop();
         }
+    }
+}
+
+impl<C: Clock, const N: usize> AsyncReceiveEvents<CanFrame> for Can<C, N> {
+    /// The interrupt handler wakes the wait once it has queued an event. On the
+    /// ESP32 the wait also looks for a transmit interrupt the controller lost,
+    /// as [`try_receive_event`](ReceiveEvents::try_receive_event) does, each
+    /// time it is polled; on a bus otherwise quiet, that is at the next
+    /// interrupt.
+    ///
+    /// # Errors
+    ///
+    /// Never.
+    fn wait_event(&mut self) -> impl Future<Output = Result<(), Error>> + Send {
+        let state = self.state;
+        poll_fn(move |cx| {
+            // The check and the waker in one critical section, which the
+            // interrupt handler can't come between.
+            state.with(|inner| {
+                #[cfg(feature = "esp32")]
+                if inner.shared.outstanding.unfinished().next().is_some() {
+                    inner.handle(&C::now());
+                }
+                if inner.shared.events.is_empty() {
+                    inner.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            })
+        })
     }
 }
 

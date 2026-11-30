@@ -26,7 +26,8 @@ than its buffer's length, so such a frame is handed over with the DLC alone, and
   (`new_fd`). The driver can't be asked to take back its queue, so a sender that may need to gives it
   one frame at a time (a capacity of 1), and the one in the controller is aborted unless it has
   started. A sender that keeps frames waiting, each with a tag of its own, and takes back those it may
-  no longer send, keeps them in a queue of its own over it.
+  no longer send, keeps them in a queue of its own over it. `AsyncReceiveEvents` waits for an event
+  under this crate's `executor` only, which sleeps on the controller's queue (the `wait` example).
 - Acceptance filters: the chip's mask filters (`FILTERS`: one on the S3, three on the S31's
   TWAI-FD), each a can-hal `Filter`, exactly or refused with `TooManyFilters`. The controller takes
   them only while stopped, so they are set in the `Config` (`with_filters`) or with
@@ -56,7 +57,9 @@ only, as FD frames upset a bus of classic controllers. FD frames go at the nomin
 controller is started without a data-phase timing, so one with the bit rate switch is refused. `filters` checks the acceptance filters in self-test
 loopback: from the configuration, set for a restart, as many as the chip holds, one too many, and
 none. `events` checks the error warning, bus errors and why a frame was given up, with no bus (GPIO 7
-and 8, free on an AtomS3 Lite).
+and 8, free on an AtomS3 Lite). `wait` checks the async wait on the crate's executor in self-test
+loopback (build with `ESP_TWAI_TX` and `ESP_TWAI_RX` both 7 to keep off the bus): a wait that loses a
+race with a timer loses nothing, and one after a frame ends with the events left to take.
 
 For the ESP32-S31 function coreboard, with the same toolchain, `cargo build-s31-coreboard --example loopback`
 and `cargo run-s31-coreboard --example loopback`: see `boards/s31-coreboard/`. CAN TX and RX are on GPIO 48 and 47. With
