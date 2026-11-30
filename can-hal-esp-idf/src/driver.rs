@@ -14,8 +14,10 @@
 //! The queue always keeps room for word of every transmission handed over: a frame received, a
 //! wake or a change of error state goes in only if there is room besides, and a frame received
 //! is dropped and counted rather than take it; a frame is refused rather than handed over
-//! without it. So each frame handed over gets its one word, even on a busy bus, and a frame the
-//! controller still has when it is stopped is told of then ([`Received::Abandoned`]).
+//! without it. So each frame handed over gets its one word, even on a busy bus; a frame the
+//! controller still has when it is stopped is told of then ([`Received::Abandoned`]), and one an
+//! ESP32-S3 cancels on going bus-off, of which ESP-IDF's driver says nothing, as it goes
+//! ([`Received::Cancelled`]).
 
 use core::ffi::c_void;
 use core::ops::{Deref, DerefMut};
@@ -61,11 +63,12 @@ const BUS_ERROR_ACK: u8 = 4;
 /// Places a bus-error marker leaves free in the receive queue: bus errors are left out before
 /// frames are.
 const BUS_ERROR_MARGIN: usize = 4;
-/// How a transmission ended, in a transmit-done marker's `dlc`: without success, with, or
-/// abandoned by a stop.
+/// How a transmission ended, in a transmit-done marker's `dlc`: without success, with, abandoned
+/// by a stop, or cancelled by going bus-off.
 const TX_FAILED: u8 = 0;
 const TX_SENT: u8 = 1;
 const TX_ABANDONED: u8 = 2;
+const TX_CANCELLED: u8 = 3;
 /// Frames the controller is given at once: the driver's transmit queue is this deep, and each
 /// needs a slot of its own until it is sent. One slot left the controller idle between frames for
 /// the interrupt, queue and thread round trip, about a third of a frame's time.
@@ -203,6 +206,11 @@ pub enum Received {
     /// The controller was stopped with the frame from `slot` not finished: it may have gone. The
     /// slot is free.
     Abandoned { slot: usize },
+    /// The controller went bus-off with the frame from `slot` in its buffer, which cancels it: it
+    /// didn't go (the error that took the controller off the bus was in it). The slot is free. Only
+    /// an ESP32-S3's: the FD controller reports such a frame finished without success, as
+    /// [`TxDone`](Self::TxDone).
+    Cancelled { slot: usize },
     /// A bus error the driver reported, when they are asked for ([`Config::bus_errors`]). Left
     /// out, though counted, when the queue is close to full.
     BusError(BusErrorKind),
@@ -322,6 +330,11 @@ struct Shared {
     slot_busy: [AtomicBool; TX_SLOTS],
     slot_failed: [AtomicBool; TX_SLOTS],
     slot_owed: [AtomicBool; TX_SLOTS],
+    /// When each slot's frame was handed over, in frames handed over, and how many have been: so
+    /// that a stop tells of the frames it abandons in that order, and going bus-off finds the frame
+    /// in the controller's buffer, the oldest owed word. A slot's is set before it is owed.
+    handed: [AtomicU32; TX_SLOTS],
+    handed_count: AtomicU32,
     /// The driver's error events by kind, to set beside `tx_failed`: a transmission the driver
     /// gives up on should show up as one of them.
     arb_lost: AtomicU32,
@@ -362,18 +375,6 @@ struct Node {
     /// The filters each start sets.
     filters: Filters,
     tx: Internal<[TxSlot; TX_SLOTS]>,
-    /// When each slot's frame was handed over, in frames handed over, and how many have been: so
-    /// that a stop tells of the frames it abandons in that order.
-    handed: [u32; TX_SLOTS],
-    handed_count: u32,
-}
-
-impl Node {
-    /// Notes that the frame in `slot` is handed over now.
-    fn hand_over(&mut self, slot: usize) {
-        self.handed[slot] = self.handed_count;
-        self.handed_count = self.handed_count.wrapping_add(1);
-    }
 }
 
 // SAFETY: the handle is used only under the mutex, and each slot's `frame.buffer` only ever points
@@ -428,6 +429,8 @@ impl Twai {
             slot_busy: Default::default(),
             slot_failed: Default::default(),
             slot_owed: Default::default(),
+            handed: Default::default(),
+            handed_count: AtomicU32::new(0),
             arb_lost: AtomicU32::new(0),
             bit_err: AtomicU32::new(0),
             form_err: AtomicU32::new(0),
@@ -457,8 +460,6 @@ impl Twai {
                 mode: Mode::Normal,
                 filters: config.filters,
                 tx,
-                handed: [0; TX_SLOTS],
-                handed_count: 0,
             }),
         }
     }
@@ -535,8 +536,7 @@ impl Twai {
             // oldest first, as they were handed over.
             stop_node(handle);
             let mut slots: [usize; TX_SLOTS] = core::array::from_fn(|slot| slot);
-            let age = |slot: &usize| node.handed_count.wrapping_sub(node.handed[*slot]);
-            slots.sort_unstable_by_key(|slot| core::cmp::Reverse(age(slot)));
+            slots.sort_unstable_by_key(|slot| core::cmp::Reverse(self.shared.age(*slot)));
             for slot in slots {
                 if self.shared.slot_owed[slot].swap(false, Ordering::Relaxed) {
                     let _ = self.shared.rx.send_back(RxFrame::tx_done(0, TX_ABANDONED, slot), 0);
@@ -628,10 +628,10 @@ impl Twai {
             })),
             TX_DONE_ID => {
                 let slot = rx.data[0].into();
-                Taken::Received(if rx.dlc == TX_ABANDONED {
-                    Received::Abandoned { slot }
-                } else {
-                    Received::TxDone { at_us: rx.ts, ok: rx.dlc == TX_SENT, slot }
+                Taken::Received(match rx.dlc {
+                    TX_ABANDONED => Received::Abandoned { slot },
+                    TX_CANCELLED => Received::Cancelled { slot },
+                    how => Received::TxDone { at_us: rx.ts, ok: how == TX_SENT, slot },
                 })
             }
             // Not a frame this crate can hold: nothing to say of it, but the reader looks round.
@@ -678,7 +678,7 @@ impl Twai {
     ///
     /// If another thread panicked holding the controller.
     pub fn retry(&self, slot: usize) -> Result<(), EspError> {
-        let mut node = self.node.lock().unwrap();
+        let node = self.node.lock().unwrap();
         let Some(handle) = node.handle else {
             return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
         };
@@ -691,8 +691,10 @@ impl Twai {
         if !self.shared.take_room() {
             return Err(EspError::from_infallible::<ESP_ERR_TIMEOUT>());
         }
-        // Owed and no longer failed before the driver has it: the interrupt may come at once.
-        owed.store(true, Ordering::Relaxed);
+        // Handed over, owed and no longer failed before the driver has it: the interrupt may come
+        // at once.
+        self.shared.hand_over(slot);
+        owed.store(true, Ordering::Release);
         failed.store(false, Ordering::Relaxed);
         if let Err(e) = esp!(unsafe { twai_node_transmit(handle, &raw const node.tx[slot].frame, 0) }) {
             owed.store(false, Ordering::Relaxed);
@@ -700,7 +702,6 @@ impl Twai {
             self.shared.give_room();
             return Err(e);
         }
-        node.hand_over(slot);
         Ok(())
     }
 
@@ -782,16 +783,16 @@ impl Twai {
         // bytes from the buffer, 8 at most for a classic frame (ESP-IDF 6.1: `_node_queue_tx`,
         // `twai_hal_format_frame`).
         slot.frame.buffer_len = if frame.kind() == Kind::Data && frame.dlc() > 8 { 0 } else { frame.data().len() };
-        // Busy and owed before the driver has it: the interrupt may free it at once.
+        // Handed over, busy and owed before the driver has it: the interrupt may free it at once.
+        self.shared.hand_over(index);
         self.shared.slot_busy[index].store(true, Ordering::Relaxed);
-        self.shared.slot_owed[index].store(true, Ordering::Relaxed);
+        self.shared.slot_owed[index].store(true, Ordering::Release);
         if let Err(e) = esp!(unsafe { twai_node_transmit(handle, &raw const slot.frame, 0) }) {
             self.shared.slot_busy[index].store(false, Ordering::Relaxed);
             self.shared.slot_owed[index].store(false, Ordering::Relaxed);
             self.shared.give_room();
             return Err(e);
         }
-        node.hand_over(index);
         self.shared.tx_frames.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -913,6 +914,22 @@ impl Shared {
     #[inline(always)]
     fn give_room(&self) {
         self.room.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Notes that the frame in `slot` is handed over now: before it is owed, so that a slot being
+    /// handed over is never taken for an older one. With the controller held.
+    fn hand_over(&self, slot: usize) {
+        let count = self.handed_count.load(Ordering::Relaxed);
+        self.handed[slot].store(count, Ordering::Relaxed);
+        self.handed_count.store(count.wrapping_add(1), Ordering::Release);
+    }
+
+    /// How many frames have been handed over since the frame in `slot` was: the oldest has the
+    /// most. Inlined, as [`take_room`](Self::take_room) is.
+    #[expect(clippy::inline_always, reason = "the interrupt handlers use it, and must not call into flash")]
+    #[inline(always)]
+    fn age(&self, slot: usize) -> u32 {
+        self.handed_count.load(Ordering::Acquire).wrapping_sub(self.handed[slot].load(Ordering::Relaxed))
     }
 }
 
@@ -1155,21 +1172,18 @@ unsafe extern "C" fn on_tx_done(_handle: twai_node_handle_t, event: *const twai_
     let ts = unsafe { esp_timer_get_time() } as u64;
     let base = shared.slots.load(Ordering::Relaxed);
     let slot = (event.done_tx_frame as usize).wrapping_sub(base) / size_of::<TxSlot>();
-    let mut kept = false;
-    if slot < TX_SLOTS {
-        if event.is_tx_success {
-            shared.slot_busy[slot].store(false, Ordering::Relaxed);
-            shared.tx_sent.fetch_add(1, Ordering::Relaxed);
-        } else {
-            shared.tx_failed.fetch_add(1, Ordering::Relaxed);
-            shared.slot_failed[slot].store(true, Ordering::Relaxed);
-        }
-        kept = shared.slot_owed[slot].swap(false, Ordering::Relaxed);
-    }
-    // Not a frame of ours, or word of it already given (by a stop): nobody waits for it, and a
-    // stale word could be taken for that of the slot's next frame.
-    if !kept {
+    // Not a frame of ours, or word of it already given (by a stop, or going bus-off): nobody waits
+    // for it, and a stale word could be taken for that of the slot's next frame, nor is the slot
+    // its frame's any longer.
+    if slot >= TX_SLOTS || !shared.slot_owed[slot].swap(false, Ordering::Relaxed) {
         return false;
+    }
+    if event.is_tx_success {
+        shared.slot_busy[slot].store(false, Ordering::Relaxed);
+        shared.tx_sent.fetch_add(1, Ordering::Relaxed);
+    } else {
+        shared.tx_failed.fetch_add(1, Ordering::Relaxed);
+        shared.slot_failed[slot].store(true, Ordering::Relaxed);
     }
     let how = if event.is_tx_success { TX_SENT } else { TX_FAILED };
     queue_from_isr(shared, &RxFrame::tx_done(ts, how, slot)).unwrap_or(false)
@@ -1220,8 +1234,50 @@ unsafe extern "C" fn on_state_change(_handle: twai_node_handle_t, event: *const 
         shared.recovering.store(false, Ordering::Relaxed);
     }
     shared.state_changed.store(true, Ordering::Relaxed);
-    if !shared.take_room() {
+    // The marker first, so that the reader hears of bus-off before the frame it cancelled.
+    let woken = shared.take_room() && queue_from_isr(shared, &RxFrame::wake()).unwrap_or(false);
+    #[cfg(not(esp_idf_soc_twai_fd_supported))]
+    if event.new_sta == twai_error_state_t_TWAI_ERROR_BUS_OFF {
+        return cancel_on_bus_off(shared) || woken;
+    }
+    woken
+}
+
+/// On going bus-off, from the state-change interrupt, the ESP32-S3's: tells the reader the frame in
+/// the controller's buffer was cancelled, and frees its slot. Returns whether that woke a
+/// higher-priority task.
+///
+/// The controller halts its transmission on going bus-off without a transmit interrupt, so the
+/// driver calls no `on_tx_done` for it; and on recovery it starts the next frame from its queue,
+/// or marks itself idle, forgetting the halted one (ESP-IDF 6.1: `esp_twai_onchip.c`,
+/// `_node_isr_main`). The controller has one buffer, which the driver fills from its queue in
+/// order, so the frame in it is the oldest owed word; the others are in the driver's queue, and go
+/// after recovery. The FD controller is set to fail every buffer on going bus-off, and the driver
+/// reports each.
+#[cfg(not(esp_idf_soc_twai_fd_supported))]
+#[expect(clippy::inline_always, reason = "the interrupt handlers use it, and must not call into flash")]
+#[inline(always)]
+fn cancel_on_bus_off(shared: &Shared) -> bool {
+    // A plain loop: an iterator's methods were compiled into flash.
+    let mut oldest = TX_SLOTS;
+    let mut oldest_age = 0;
+    let mut slot = 0;
+    while slot < TX_SLOTS {
+        if shared.slot_owed[slot].load(Ordering::Acquire) {
+            let age = shared.age(slot);
+            if oldest == TX_SLOTS || age > oldest_age {
+                (oldest, oldest_age) = (slot, age);
+            }
+        }
+        slot += 1;
+    }
+    // None owed, or its word given meanwhile.
+    if oldest >= TX_SLOTS || !shared.slot_owed[oldest].swap(false, Ordering::Relaxed) {
         return false;
     }
-    queue_from_isr(shared, &RxFrame::wake()).unwrap_or(false)
+    shared.tx_failed.fetch_add(1, Ordering::Relaxed);
+    shared.slot_failed[oldest].store(false, Ordering::Relaxed);
+    shared.slot_busy[oldest].store(false, Ordering::Relaxed);
+    // Into the place kept for word of it.
+    queue_from_isr(shared, &RxFrame::tx_done(0, TX_CANCELLED, oldest)).unwrap_or(false)
 }

@@ -11,13 +11,17 @@
 //!    bus-off. The warning is set on the way, the frame is given up as [`Failure::BusOff`], no bus
 //!    error is reported, but they are counted. After `recover`, error active, and the warning
 //!    cleared.
-//! 2. The same with bus errors reported: bit errors, as many reported as counted.
+//! 2. The same with bus errors reported: bit errors among them, as many reported as counted. The
+//!    ESP32-S3 reports only bit errors; the FD controller (on an ESP32-C5) reported as many form
+//!    errors as bit errors, two to each attempt, so it went bus-off in half the attempts.
 //! 3. TX and RX on GPIO 7 alone, in normal mode: the controller hears its own frame, but nobody
 //!    acknowledges it. Acknowledgement errors, the warning set and error passive, where a missing
 //!    acknowledgement no longer raises the counter, so it stays there; then the frame is aborted.
 //!
-//! The pins are free on an M5Stack `AtomS3` Lite, beside the Atomic CAN Base's 5 and 6. Each check
-//! is logged as it passes or fails, then a summary.
+//! The pins are free on an M5Stack `AtomS3` Lite, beside the Atomic CAN Base's 5 and 6. Set others
+//! with `ESP_TWAI_EVENTS_TX` and `ESP_TWAI_EVENTS_RX` at build time: names of their own, as a
+//! board's `ESP_TWAI_TX` and `ESP_TWAI_RX` are on a bus, which this mustn't be. Each check is
+//! logged as it passes or fails, then a summary.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,8 +30,20 @@ use can_hal::{BusErrorKind, BusState, CanFrame, CanId, ConfirmedTransmit, Event,
 use can_hal_esp_idf::{Config, ConfirmedChannel, Mode, Twai};
 use esp_idf_svc::hal::gpio::{AnyInputPin, AnyOutputPin};
 
-const TX: u8 = 7;
-const RX: u8 = 8;
+const TX: u8 = pin(option_env!("ESP_TWAI_EVENTS_TX"), 7);
+const RX: u8 = pin(option_env!("ESP_TWAI_EVENTS_RX"), 8);
+
+/// A pin number set at build time, or `default`.
+const fn pin(set: Option<&str>, default: u8) -> u8 {
+    match set {
+        Some(set) => match u8::from_str_radix(set, 10) {
+            Ok(pin) => pin,
+            Err(_) => panic!("a pin is a number"),
+        },
+        None => default,
+    }
+}
+
 const BITRATE: u32 = 125_000;
 
 /// What a phase saw.
@@ -147,7 +163,7 @@ fn to_bus_off(passed: &mut u32, total: &mut u32, phase: u8, bus_errors: bool) ->
     log::info!("   a frame handed over after recovery: {after:?}");
     check(passed, total, "   a frame can be handed over after recovery", after.is_ok());
     if bus_errors {
-        check(passed, total, "   bit errors reported, as many as counted", seen.bus_errors > 0 && seen.of_kind == seen.bus_errors && seen.bus_errors == counted);
+        check(passed, total, "   bit errors among those reported, as many as counted", seen.of_kind > 0 && seen.bus_errors == counted);
     } else {
         check(passed, total, "   no bus error reported, but counted", seen.bus_errors == 0 && counted > 0);
     }
