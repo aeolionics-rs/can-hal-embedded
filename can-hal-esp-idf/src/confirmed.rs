@@ -25,6 +25,11 @@
 //!   outstanding, so none is lost: a frame received is dropped and counted rather than take it,
 //!   and a frame is refused ([`TryTransmitError::Full`]) rather than handed over without it. A
 //!   frame nobody acknowledges is retransmitted until somebody does, and is reported then.
+//! - **Going bus-off** fails the frames the controller has ([`Failure::BusOff`], or, withdrawn,
+//!   [`Abort::Confirmed`]: they didn't go), after the change of state, and frees their room; the
+//!   frames queued behind them stay, and go after [recovery](Recover). On the ESP32-S3 that is the
+//!   frame in its buffer, which the driver says nothing of: this crate does
+//!   ([`Received::Cancelled`](crate::Received::Cancelled)).
 //! - **A stop** ([`Twai::stop`], or a restart) abandons the frames the controller has: each is
 //!   reported [`Failure::Unconfirmed`] (or, withdrawn, [`Abort::Unconfirmed`]), as it may have gone.
 //! - **The error state** is reported as [`Event::BusStateChanged`] when it changes, in its place
@@ -204,6 +209,7 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
                 }
                 Received::TxDone { at_us, ok, slot } => self.done(slot, ok, at_us),
                 Received::Abandoned { slot } => self.abandoned(slot),
+                Received::Cancelled { slot } => self.cancelled(slot),
                 Received::BusError(kind) => Some(Event::BusError(kind)),
             };
             if event.is_some() {
@@ -272,6 +278,15 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
         let index = self.outstanding.iter().position(|outstanding| outstanding.slot == slot)?;
         let outstanding = self.outstanding.remove(index)?;
         let outcome = if outstanding.withdrawn { Outcome::Aborted(Abort::Unconfirmed) } else { Outcome::Failed(Failure::Unconfirmed) };
+        Some(Event::Transmitted { id: outstanding.id, outcome })
+    }
+
+    /// The controller went bus-off with the frame from `slot` in its buffer, which didn't go: its
+    /// report (or none, if the slot's frame was already reported).
+    fn cancelled(&mut self, slot: usize) -> Option<Event<F, Duration>> {
+        let index = self.outstanding.iter().position(|outstanding| outstanding.slot == slot)?;
+        let outstanding = self.outstanding.remove(index)?;
+        let outcome = if outstanding.withdrawn { Outcome::Aborted(Abort::Confirmed) } else { Outcome::Failed(Failure::BusOff) };
         Some(Event::Transmitted { id: outstanding.id, outcome })
     }
 }

@@ -71,7 +71,7 @@ on. A
 firmware using this crate has one `Twai` on this chip, as the crate's register reads are
 the first controller's and the driver doesn't say which a node got. What differs goes by the controller
 as ESP-IDF names it, `twai` or `twaifd` (`esp_idf_soc_twai_fd_supported`), not the chip: the C5 has the
-same FD controller, but only the S31's has been run. `TX_BUFFERS` says how many frames it can hold to send. Received frames are timed by the
+same FD controller, but only the S31's has been run fully (the C5's has run `events`). `TX_BUFFERS` says how many frames it can hold to send. Received frames are timed by the
 controller there, at the frame's end, rather than in the interrupt handler.
 
 Cargo.lock is resolved for whichever chip built last. Cargo warns of the S31's patches "not used"
