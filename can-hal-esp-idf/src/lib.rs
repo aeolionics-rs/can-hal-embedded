@@ -20,6 +20,7 @@ mod confirmed;
 mod driver;
 pub mod executor;
 mod frame;
+mod timing;
 
 pub use chip::TX_BUFFERS;
 pub use confirmed::{ChannelFrame, ConfirmedChannel};

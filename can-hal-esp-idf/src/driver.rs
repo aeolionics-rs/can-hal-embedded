@@ -32,14 +32,14 @@ use esp_idf_svc::hal::task::queue::Queue;
 use esp_idf_svc::sys::{
     BaseType_t, ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT, ESP_OK, EspError, MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL, esp, esp_timer_get_time, heap_caps_aligned_alloc, heap_caps_free, twai_error_event_data_t, twai_error_state_t,
     twai_error_state_t_TWAI_ERROR_ACTIVE, twai_error_state_t_TWAI_ERROR_BUS_OFF, twai_event_callbacks_t, twai_frame_t, twai_mask_filter_config_t, twai_new_node_onchip, twai_node_config_mask_filter, twai_node_delete, twai_node_disable,
-    twai_node_enable, twai_node_get_info, twai_node_handle_t, twai_node_receive_from_isr, twai_node_record_t, twai_node_recover, twai_node_register_event_callbacks, twai_node_status_t, twai_node_transmit, twai_onchip_node_config_t,
-    twai_rx_done_event_data_t, twai_state_change_event_data_t, twai_tx_done_event_data_t, xQueueGenericSendFromISR,
+    twai_node_enable, twai_node_get_info, twai_node_handle_t, twai_node_receive_from_isr, twai_node_reconfig_timing, twai_node_record_t, twai_node_recover, twai_node_register_event_callbacks, twai_node_status_t, twai_node_transmit,
+    twai_onchip_node_config_t, twai_rx_done_event_data_t, twai_state_change_event_data_t, twai_tx_done_event_data_t, xQueueGenericSendFromISR,
 };
 
 use can_hal::{BusErrorKind, CanId, Filter};
 
-use crate::chip;
 use crate::frame::{FD_BRS, FD_ESI, Frame, Kind, MAX_DATA_LEN, fd_dlc_to_len};
+use crate::{chip, timing};
 
 /// Retransmit until the frame goes out, as CAN controllers do. On the ESP32-S3 the driver (ESP-IDF's
 /// TWAI HAL v1) sends a frame once, in single-shot mode, for any limit but -1: a frame that loses
@@ -979,7 +979,8 @@ fn start_node(tx_gpio: i32, rx_gpio: i32, bitrate: u32, mode: Mode, filters: &Fi
         on_state_change: Some(on_state_change),
         on_error: Some(on_error),
     };
-    let started = set_node_filters(handle, filters)
+    let started = set_node_timing(handle, bitrate)
+        .and_then(|()| set_node_filters(handle, filters))
         .and_then(|()| esp!(unsafe { twai_node_register_event_callbacks(handle, &raw const callbacks, ptr::from_ref::<Shared>(shared) as *mut c_void) }))
         .and_then(|()| esp!(unsafe { twai_node_enable(handle) }));
     match started {
@@ -989,6 +990,14 @@ fn start_node(tx_gpio: i32, rx_gpio: i32, bitrate: u32, mode: Mode, filters: &Fi
             Err(e)
         }
     }
+}
+
+/// Sets a node not yet enabled to this crate's timing for `bitrate` ([`timing`]): ESP-IDF's, with
+/// a wider sync jump. A bitrate the controller can't run exactly keeps ESP-IDF's.
+fn set_node_timing(handle: twai_node_handle_t, bitrate: u32) -> Result<(), EspError> {
+    let Some(timing) = timing::for_bitrate(bitrate, &chip::TIMING) else { return Ok(()) };
+    // SAFETY: a node just made and not enabled, as the driver wants for a change of timing.
+    esp!(unsafe { twai_node_reconfig_timing(handle, &raw const timing, ptr::null()) })
 }
 
 /// Writes `filters` into a node not yet enabled: each in a mask filter, the rest closed (an
