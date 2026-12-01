@@ -18,10 +18,10 @@ than its buffer's length, so such a frame is handed over with the DLC alone, and
   every frame handed over: a frame received is dropped and counted rather than take it, and a
   frame is refused rather than handed over without it. A stop tells of the frames it abandons.
   `wait` blocks until there is something to receive and leaves it there, for an executor to sleep
-  on. Its bit timing is ESP-IDF's but for the sync jump width, which is as wide as phase segment 2
-  rather than half of it: on the S3 at 250 kbit/s, ESP-IDF's one quantum (200 ns) left the
-  controller flagging about one frame in 300 that the rest of a bus had taken, and three flagged
-  none.
+  on. Its bit timing is can-common's solver's, at ESP-IDF's sample points: the most quanta that
+  reach the sample point, and a sync jump width as wide as phase segment 2 rather than ESP-IDF's
+  half of it. On the S3 at 250 kbit/s, ESP-IDF's one quantum (200 ns) left the controller flagging
+  about one frame in 300 that the rest of a bus had taken.
 - `ConfirmedChannel`: the controller as a confirmed channel of can-hal's frames (`ConfirmedTransmit`
   and `ReceiveEvents`): each frame handed over only when there is room, reported once its
   transmission ends, in the order handed over, among the frames received and the changes of error
