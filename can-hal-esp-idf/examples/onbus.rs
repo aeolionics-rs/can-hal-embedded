@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use can_hal::{CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents};
-use can_hal_esp_idf::{ConfirmedChannel, Mode, Received, State, TX_SLOTS, now_us};
+use can_hal_esp_idf::{Config, ConfirmedChannel, Mode, Received, State, TX_SLOTS, now_us};
 
 mod common;
 
@@ -103,8 +103,8 @@ impl Heard {
 fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    let twai = Arc::new(common::twai());
-    twai.start(250_000, Mode::ListenOnly)?;
+    let twai = Arc::new(common::twai_with(Config::new(250_000).with_mode(Mode::ListenOnly)));
+    twai.start()?;
 
     log::info!("listening for {LISTEN:?}");
     let mut heard = Heard::default();
@@ -126,7 +126,8 @@ fn main() -> anyhow::Result<()> {
     let mut not_active = 0;
     for restart in 0..RESTARTS {
         let mode = if restart % 2 == 0 { Mode::Normal } else { Mode::ListenOnly };
-        twai.reconfigure(250_000, mode)?;
+        twai.reconfigure(Config::new(250_000).with_mode(mode))?;
+        twai.start()?;
         let state = twai.status().state;
         if state != Some(State::Active) {
             not_active += 1;
@@ -134,7 +135,8 @@ fn main() -> anyhow::Result<()> {
         }
     }
     log::info!("{RESTARTS} restarts, {not_active} not active at once");
-    twai.reconfigure(250_000, Mode::Normal)?;
+    twai.reconfigure(Config::new(250_000))?;
+    twai.start()?;
     log::info!("on the bus for {JOIN:?}");
     let mut heard = Heard::default();
     let mut times = Times::default();

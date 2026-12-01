@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use can_hal::{CanFrame, ConfirmedTransmit, Event, Outcome, ReceiveEvents, TryTransmitError};
-use can_hal_esp_idf::{ConfirmedChannel, FD_BRS, Frame, Kind, Mode, TX_SLOTS, Twai};
+use can_hal_esp_idf::{Config, ConfirmedChannel, FD_BRS, Frame, Kind, Mode, TX_SLOTS, Twai};
 
 mod common;
 
@@ -101,8 +101,8 @@ fn sent_and_heard(twai: &Arc<Twai>) -> anyhow::Result<String> {
 fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    let twai = Arc::new(common::twai());
-    twai.start(250_000, Mode::Loopback)?;
+    let twai = Arc::new(common::twai_with(Config::new(250_000).with_mode(Mode::Loopback)));
+    twai.start()?;
     let results = [("1. the frame's rules", rules()), ("2. to and from can-hal", conversions()), ("3. sent and heard in loopback", sent_and_heard(&twai))];
     let mut failed = 0;
     for (name, result) in &results {

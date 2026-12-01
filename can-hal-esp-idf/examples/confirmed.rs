@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use can_hal::{BusStatus, CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents, Statistics, TransmitId, TryTransmitError};
-use can_hal_esp_idf::{ConfirmedChannel, Mode};
+use can_hal_esp_idf::ConfirmedChannel;
 
 mod common;
 
@@ -56,7 +56,7 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     let twai = Arc::new(common::twai());
-    twai.start(250_000, Mode::Normal)?;
+    twai.start()?;
     let results = [
         ("1. in order, each once", in_order(&twai)),
         ("2. refused without room", refused_without_room(&twai)),

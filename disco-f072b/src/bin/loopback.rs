@@ -103,7 +103,7 @@ async fn main(_spawner: Spawner) {
     CEC_CAN::unpend();
     // SAFETY: its handler is bound above.
     unsafe { CEC_CAN::enable() };
-    can.start();
+    can.start().unwrap();
 
     let mut failures = 0u32;
     failures += every_classic_frame(&mut can).await;
@@ -311,7 +311,7 @@ async fn filters(can: &mut Channel, config: Config) -> u32 {
         error!("filters: two banks: {}", Debug2Format(&e));
         return failures + 1;
     }
-    can.start();
+    can.start().unwrap();
     let two = [Filter::new(CanId::new_extended(0x1234_5600).unwrap(), 0x1FFF_FF00), Filter::new(CanId::new_standard(0x700).unwrap(), 0x7FF)];
     let _ = can.set_filters(&two);
     failures += sent(can, &extended(0x1234_5678), true).await;

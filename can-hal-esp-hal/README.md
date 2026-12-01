@@ -111,6 +111,12 @@ let mut can = twai::Can::new(config, twai::Controller::Twai0, &STATE, on_can, Op
 `time::Instant`. The application's interrupt handler calls
 `State::on_interrupt`, which stamps everything it takes in with the clock.
 
+The channel has `new` and `release` only, not the `Config`, `start`, `stop`,
+`reconfigure` and `reinitialize` of this repository's other drivers: esp-hal's
+driver holds the configuration and starts the controller. To change it,
+`release` the channel, which hands back esp-hal's driver still on the bus,
+change it there, and build a new channel.
+
 ## What each backend does
 
 **C5, CAN FD.** esp-hal's `canfd` has all a confirmed channel needs in its
