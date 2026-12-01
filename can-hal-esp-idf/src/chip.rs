@@ -24,21 +24,24 @@ mod twai {
 
     use esp_idf_svc::sys::DR_REG_TWAI_BASE;
 
-    use crate::timing::Limits;
+    use can_common::timing::Limits;
 
-    /// The bit timing's limits (`hal/twai_ll.h`): an even prescaler, no propagation segment of its
-    /// own (it is counted in segment 1), and the 80 MHz APB clock, ESP-IDF's default source.
-    pub(crate) const TIMING: Limits = Limits {
-        source_hz: 80_000_000,
-        brp_min: 2,
-        brp_max: 16384,
-        brp_step: 2,
+    use crate::timing::Timing;
+
+    /// The bit timing's limits (`hal/twai_ll.h`): an even prescaler up to 16384, no propagation
+    /// segment of its own (it is counted in segment 1), and the 80 MHz APB clock, ESP-IDF's default
+    /// source.
+    pub(crate) const TIMING: Timing = Timing {
+        limits: Limits {
+            prescaler: 16384 / 2,
+            seg1: 16,
+            seg2: 8,
+            sjw: 4,
+        },
+        clock_hz: 80_000_000 / 2,
+        prescaler_step: 2,
         prop_max: 0,
-        tseg1_min: 1,
-        tseg1_max: 16,
-        tseg2_min: 1,
-        tseg2_max: 8,
-        sjw_max: 4,
+        phase1_max: 16,
     };
 
     /// The command register, and in it the bit that aborts a transmission that hasn't started
@@ -99,21 +102,25 @@ mod twaifd {
     #[cfg(esp32s31)]
     use esp_idf_svc::sys::DR_REG_TWAIFD0_BASE as BASE;
 
-    use crate::timing::Limits;
+    use can_common::timing::Limits;
 
-    /// The nominal bit timing's limits (`hal/twaifd_ll.h`, the widths in `soc/twaifd_reg.h`), and
-    /// ESP-IDF's default source: 80 MHz on both, the C5's `PLL_F80M` and the S31's `REF_F80M`.
-    pub(crate) const TIMING: Limits = Limits {
-        source_hz: 80_000_000,
-        brp_min: 1,
-        brp_max: 0xFF,
-        brp_step: 1,
+    use crate::timing::Timing;
+
+    /// The nominal bit timing's limits (`hal/twaifd_ll.h`, the widths in `soc/twaifd_reg.h`): a
+    /// prescaler up to 255, a propagation segment up to 127 and phase 1 up to 63, so 190 before the
+    /// sample point; and ESP-IDF's default source: 80 MHz on both, the C5's `PLL_F80M` and the
+    /// S31's `REF_F80M`.
+    pub(crate) const TIMING: Timing = Timing {
+        limits: Limits {
+            prescaler: 0xFF,
+            seg1: 0x7F + 0x3F,
+            seg2: 0x3F,
+            sjw: 0x1F,
+        },
+        clock_hz: 80_000_000,
+        prescaler_step: 1,
         prop_max: 0x7F,
-        tseg1_min: 0,
-        tseg1_max: 0x3F,
-        tseg2_min: 1,
-        tseg2_max: 0x3F,
-        sjw_max: 0x1F,
+        phase1_max: 0x3F,
     };
 
     /// How many frames the controller can hold to send, as [`log_hardware`] reads on the S31.

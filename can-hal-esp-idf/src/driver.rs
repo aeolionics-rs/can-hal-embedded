@@ -992,8 +992,8 @@ fn start_node(tx_gpio: i32, rx_gpio: i32, bitrate: u32, mode: Mode, filters: &Fi
     }
 }
 
-/// Sets a node not yet enabled to this crate's timing for `bitrate` ([`timing`]): ESP-IDF's, with
-/// a wider sync jump. A bitrate the controller can't run exactly keeps ESP-IDF's.
+/// Sets a node not yet enabled to this crate's timing for `bitrate` ([`timing`]): can-common's
+/// solver's, at ESP-IDF's sample points. A bitrate the controller can't run exactly keeps ESP-IDF's.
 fn set_node_timing(handle: twai_node_handle_t, bitrate: u32) -> Result<(), EspError> {
     let Some(timing) = timing::for_bitrate(bitrate, &chip::TIMING) else { return Ok(()) };
     // SAFETY: a node just made and not enabled, as the driver wants for a change of timing.
