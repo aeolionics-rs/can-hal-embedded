@@ -10,11 +10,11 @@
 #[cfg(not(esp_idf_soc_twai_fd_supported))]
 pub use twai::TX_BUFFERS;
 #[cfg(not(esp_idf_soc_twai_fd_supported))]
-pub(crate) use twai::{abort, after_read};
+pub(crate) use twai::{TIMING, abort, after_read};
 #[cfg(esp_idf_soc_twai_fd_supported)]
 pub use twaifd::TX_BUFFERS;
 #[cfg(esp_idf_soc_twai_fd_supported)]
-pub(crate) use twaifd::{STAMPS_HZ, abort, after_read, log_hardware};
+pub(crate) use twaifd::{STAMPS_HZ, TIMING, abort, after_read, log_hardware};
 
 /// The ESP32-S3's controller (ESP32-S3 TRM): one, with a receive FIFO of 64 bytes. The other chips
 /// with this kind, such as the C6 and P4, have more than one and aren't tried.
@@ -23,6 +23,23 @@ mod twai {
     use core::ptr;
 
     use esp_idf_svc::sys::DR_REG_TWAI_BASE;
+
+    use crate::timing::Limits;
+
+    /// The bit timing's limits (`hal/twai_ll.h`): an even prescaler, no propagation segment of its
+    /// own (it is counted in segment 1), and the 80 MHz APB clock, ESP-IDF's default source.
+    pub(crate) const TIMING: Limits = Limits {
+        source_hz: 80_000_000,
+        brp_min: 2,
+        brp_max: 16384,
+        brp_step: 2,
+        prop_max: 0,
+        tseg1_min: 1,
+        tseg1_max: 16,
+        tseg2_min: 1,
+        tseg2_max: 8,
+        sjw_max: 4,
+    };
 
     /// The command register, and in it the bit that aborts a transmission that hasn't started
     /// (`TWAI_CMD_REG`).
@@ -81,6 +98,23 @@ mod twaifd {
     use esp_idf_svc::sys::DR_REG_TWAI0_BASE as BASE;
     #[cfg(esp32s31)]
     use esp_idf_svc::sys::DR_REG_TWAIFD0_BASE as BASE;
+
+    use crate::timing::Limits;
+
+    /// The nominal bit timing's limits (`hal/twaifd_ll.h`, the widths in `soc/twaifd_reg.h`), and
+    /// ESP-IDF's default source: 80 MHz on both, the C5's `PLL_F80M` and the S31's `REF_F80M`.
+    pub(crate) const TIMING: Limits = Limits {
+        source_hz: 80_000_000,
+        brp_min: 1,
+        brp_max: 0xFF,
+        brp_step: 1,
+        prop_max: 0x7F,
+        tseg1_min: 0,
+        tseg1_max: 0x3F,
+        tseg2_min: 1,
+        tseg2_max: 0x3F,
+        sjw_max: 0x1F,
+    };
 
     /// How many frames the controller can hold to send, as [`log_hardware`] reads on the S31.
     pub const TX_BUFFERS: usize = 4;
