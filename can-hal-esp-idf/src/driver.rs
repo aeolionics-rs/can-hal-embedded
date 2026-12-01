@@ -121,18 +121,23 @@ fn filter_set(filters: &[Filter]) -> Result<Filters, TooManyFilters> {
     Ok(set)
 }
 
-/// How much the controller keeps. Its pins are for [`Twai::new`], its bitrate and mode for
-/// [`Twai::start`].
+/// How the controller is set up, for [`Twai::new`] and [`Twai::reconfigure`]; its pins are given
+/// to [`Twai::new`].
 ///
 /// Acceptance filters belong here, as the TWAI takes them only while it is stopped: there is no
 /// live [`Filterable`](can_hal::Filterable). A frame passes if it matches any filter; with none,
 /// everything passes.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
+    /// The bitrate, in bits a second. The timing is can-common's solver's at ESP-IDF's sample
+    /// points, or ESP-IDF's own for a bitrate the controller can't run exactly.
+    pub bitrate: u32,
+    pub mode: Mode,
     /// How many received frames (and transmit-done markers) wait for the reader; each takes about
     /// 90 bytes of internal RAM. Make it long enough for the longest the reader may be away, at
     /// the bus's full load: a 250 kbit/s bus carries about 2,000 frames a second. More than
-    /// [`TX_SLOTS`], as that much is kept for word of the frames handed over.
+    /// [`TX_SLOTS`], as that much is kept for word of the frames handed over. Only
+    /// [`Twai::new`] takes it: the queue keeps its length for the controller's life.
     pub rx_queue_len: usize,
     /// Whether each bus error is reported, as [`Received::BusError`] (and so by the confirmed
     /// channel as can-hal's `Event::BusError`). Off by default: on a faulty bus there can be
@@ -141,18 +146,34 @@ pub struct Config {
     filters: Filters,
 }
 
-impl Default for Config {
-    /// 64 frames' room for the reader: 30 ms at full load at 250 kbit/s. No filters.
-    fn default() -> Self {
+impl Config {
+    /// `bitrate` in normal mode, with 64 frames' room for the reader (30 ms at full load at
+    /// 250 kbit/s), bus errors not reported, and no filters.
+    #[must_use]
+    pub const fn new(bitrate: u32) -> Self {
         Config {
+            bitrate,
+            mode: Mode::Normal,
             rx_queue_len: 64,
             bus_errors: false,
             filters: [None; FILTERS],
         }
     }
-}
 
-impl Config {
+    /// The same, in `mode`.
+    #[must_use]
+    pub const fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// The same, with room for `len` frames waiting for the reader.
+    #[must_use]
+    pub const fn with_rx_queue_len(mut self, len: usize) -> Self {
+        self.rx_queue_len = len;
+        self
+    }
+
     /// The same, with `filters`: each an identifier and mask (standard or extended), in one of
     /// the controller's mask filters, exactly.
     ///
@@ -220,7 +241,7 @@ pub enum Received {
 #[derive(Clone, Copy, Debug)]
 pub struct Status {
     /// Whether it is started. Its bitrate and mode are those it last started with, 0 and normal if
-    /// it never has.
+    /// it never has: not those of a [`reconfigure`](Twai::reconfigure) since.
     pub running: bool,
     pub bitrate: u32,
     pub mode: Mode,
@@ -342,8 +363,8 @@ struct Shared {
     form_err: AtomicU32,
     stuff_err: AtomicU32,
     ack_err: AtomicU32,
-    /// Whether bus errors are put in the queue too ([`Config::bus_errors`]).
-    report_bus_errors: bool,
+    /// Whether bus errors are put in the queue too ([`Config::bus_errors`]), as of the last start.
+    report_bus_errors: AtomicBool,
     overruns: AtomicU32,
     fifo_depths: [AtomicU32; 5],
     state: AtomicU32,
@@ -370,10 +391,10 @@ struct TxSlot {
 /// replacing the node are serialized.
 struct Node {
     handle: Option<twai_node_handle_t>,
-    bitrate: u32,
-    mode: Mode,
-    /// The filters each start sets.
-    filters: Filters,
+    /// The configuration the next start takes.
+    config: Config,
+    /// The configuration it last started with, if it has.
+    ran: Option<Config>,
     tx: Internal<[TxSlot; TX_SLOTS]>,
 }
 
@@ -405,7 +426,8 @@ unsafe impl Send for Twai {}
 unsafe impl Sync for Twai {}
 
 impl Twai {
-    /// The controller, stopped, on the pins driving the transceiver's TXD and reading its RXD.
+    /// The controller on the pins driving the transceiver's TXD and reading its RXD, set up with
+    /// `config` and stopped: then [`start`](Self::start) it.
     ///
     /// # Panics
     ///
@@ -413,7 +435,7 @@ impl Twai {
     /// received while every slot holds a frame.
     #[must_use]
     #[expect(clippy::needless_pass_by_value, reason = "taken, so that nothing else can have them")]
-    pub fn new(tx: impl OutputPin + 'static, rx: impl InputPin + 'static, config: &Config) -> Self {
+    pub fn new(tx: impl OutputPin + 'static, rx: impl InputPin + 'static, config: Config) -> Self {
         assert!(config.rx_queue_len > TX_SLOTS, "a receive queue of more than {TX_SLOTS}, not {}", config.rx_queue_len);
         let (tx_gpio, rx_gpio) = (i32::from(tx.pin()), i32::from(rx.pin()));
         let shared = Internal::new(Shared {
@@ -436,7 +458,7 @@ impl Twai {
             form_err: AtomicU32::new(0),
             stuff_err: AtomicU32::new(0),
             ack_err: AtomicU32::new(0),
-            report_bus_errors: config.bus_errors,
+            report_bus_errors: AtomicBool::new(config.bus_errors),
             overruns: AtomicU32::new(0),
             fifo_depths: Default::default(),
             state: AtomicU32::new(twai_error_state_t_TWAI_ERROR_ACTIVE),
@@ -454,59 +476,63 @@ impl Twai {
             tx_gpio,
             rx_gpio,
             shared,
-            node: Mutex::new(Node {
-                handle: None,
-                bitrate: 0,
-                mode: Mode::Normal,
-                filters: config.filters,
-                tx,
-            }),
+            node: Mutex::new(Node { handle: None, config, ran: None, tx }),
         }
     }
 
-    /// Starts the controller, stopped as it must be, at `bitrate` in `mode`. Its interrupt goes to the
+    /// Starts the controller with its configuration, if it is stopped. Its interrupt goes to the
     /// calling thread's core, so call this from the thread that sees to the bus. If it can't start
-    /// as asked and has run before, it goes back to how it last ran; the error is returned either
-    /// way, and [`Status::running`] says which became of it.
+    /// as configured and has run before, it goes back to the configuration it last ran with and
+    /// starts with that; the error is returned either way, and [`Status::running`] says which
+    /// became of it.
     ///
     /// # Errors
     ///
-    /// `ESP_ERR_INVALID_STATE` if it is started; else the driver's, as it can't start the node as asked.
+    /// The driver's, as it can't start the node as configured: a bitrate it can't make, say.
     ///
     /// # Panics
     ///
     /// If another thread panicked holding the controller.
-    pub fn start(&self, bitrate: u32, mode: Mode) -> Result<(), EspError> {
+    pub fn start(&self) -> Result<(), EspError> {
         let mut node = self.node.lock().unwrap();
         if node.handle.is_some() {
-            return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
+            return Ok(());
         }
-        let first = node.bitrate == 0;
-        match start_node(self.tx_gpio, self.rx_gpio, bitrate, mode, &node.filters, &self.shared) {
-            Ok(handle) => {
-                (node.handle, node.bitrate, node.mode) = (Some(handle), bitrate, mode);
-                self.shared.state.store(twai_error_state_t_TWAI_ERROR_ACTIVE, Ordering::Relaxed);
-                // So that a reader of the state, the confirmed channel's, sees the reset.
-                self.shared.state_changed.store(true, Ordering::Relaxed);
-                self.shared.recovering.store(false, Ordering::Relaxed);
-                #[cfg(esp_idf_soc_twai_fd_supported)]
-                if first {
-                    chip::log_hardware();
-                }
-                Ok(())
-            }
-            Err(e) => {
-                if !first && let Ok(handle) = start_node(self.tx_gpio, self.rx_gpio, node.bitrate, node.mode, &node.filters, &self.shared) {
-                    node.handle = Some(handle);
-                }
-                Err(e)
-            }
+        let config = node.config;
+        let error = match self.start_with(&mut node, config) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if let Some(ran) = node.ran
+            && self.start_with(&mut node, ran).is_ok()
+        {
+            node.config = ran;
         }
+        Err(error)
+    }
+
+    /// Starts a stopped node with `config`.
+    fn start_with(&self, node: &mut Node, config: Config) -> Result<(), EspError> {
+        #[cfg(esp_idf_soc_twai_fd_supported)]
+        let first = node.ran.is_none();
+        self.shared.report_bus_errors.store(config.bus_errors, Ordering::Relaxed);
+        let handle = start_node(self.tx_gpio, self.rx_gpio, &config, &self.shared)?;
+        (node.handle, node.ran) = (Some(handle), Some(config));
+        self.shared.state.store(twai_error_state_t_TWAI_ERROR_ACTIVE, Ordering::Relaxed);
+        // So that a reader of the state, the confirmed channel's, sees the reset.
+        self.shared.state_changed.store(true, Ordering::Relaxed);
+        self.shared.recovering.store(false, Ordering::Relaxed);
+        #[cfg(esp_idf_soc_twai_fd_supported)]
+        if first {
+            chip::log_hardware();
+        }
+        Ok(())
     }
 
     /// Sets the acceptance filters, as [`Config::with_filters`], for the next
-    /// [`start`](Self::start) (or [`reconfigure`](Self::reconfigure)): the TWAI takes filters only
-    /// while stopped, so a running controller keeps its filters until then.
+    /// [`start`](Self::start): the TWAI takes filters only while stopped, so a running controller
+    /// keeps its filters until then. A [`reconfigure`](Self::reconfigure) replaces them with its
+    /// configuration's.
     ///
     /// # Errors
     ///
@@ -517,18 +543,23 @@ impl Twai {
     /// If another thread panicked holding the controller.
     pub fn set_filters(&self, filters: &[Filter]) -> Result<(), TooManyFilters> {
         let set = filter_set(filters)?;
-        self.node.lock().unwrap().filters = set;
+        self.node.lock().unwrap().config.filters = set;
         Ok(())
     }
 
-    /// Stops the controller, if it is started. Frames already received stay queued; any frame in a
-    /// transmit slot is abandoned, and told of as [`Received::Abandoned`] after them, and every
-    /// slot is free again.
+    /// Stops the controller, if it is started, leaving the bus: [`start`](Self::start) rejoins
+    /// it. Frames already received stay queued; any frame in a transmit slot is abandoned, and
+    /// told of as [`Received::Abandoned`] after them, and every slot is free again.
+    ///
+    /// # Errors
+    ///
+    /// None yet: ESP-IDF's disable and delete of a node say nothing that would be one. It returns
+    /// a `Result` as the other drivers' `stop` does.
     ///
     /// # Panics
     ///
     /// If another thread panicked holding the controller.
-    pub fn stop(&self) {
+    pub fn stop(&self) -> Result<(), EspError> {
         let mut node = self.node.lock().unwrap();
         if let Some(handle) = node.handle.take() {
             // Disabling aborts any transmission, so the slots are free again. The driver says
@@ -544,6 +575,7 @@ impl Twai {
             }
         }
         self.free_slots();
+        Ok(())
     }
 
     /// Whether the controller is started.
@@ -564,26 +596,28 @@ impl Twai {
     #[must_use]
     pub fn is_running_as(&self, bitrate: u32, mode: Mode) -> bool {
         let node = self.node.lock().unwrap();
-        node.handle.is_some() && (node.bitrate, node.mode) == (bitrate, mode)
+        node.handle.is_some() && node.ran.is_some_and(|ran| (ran.bitrate, ran.mode) == (bitrate, mode))
     }
 
-    /// Restarts the controller at `bitrate` in `mode`, if it isn't already, at once (see
-    /// [`stop`](Self::stop) and [`start`](Self::start)). A thread with frames on the way out waits
-    /// for their reports first, as a restart abandons any the controller still has.
+    /// Stops the controller if it is started (see [`stop`](Self::stop)) and sets it up afresh with
+    /// `config`, leaving it stopped: then [`start`](Self::start) it. The receive queue keeps the
+    /// length [`new`](Self::new) gave it. A thread with frames on the way out waits for their
+    /// reports first, as a stop abandons any the controller still has.
+    ///
+    /// Each start makes a new node, its error counters at 0, so there is no `reinitialize` beside
+    /// this, as the ST and Microchip drivers have.
     ///
     /// # Errors
     ///
-    /// As for [`start`](Self::start).
+    /// As for [`stop`](Self::stop).
     ///
     /// # Panics
     ///
     /// If another thread panicked holding the controller.
-    pub fn reconfigure(&self, bitrate: u32, mode: Mode) -> Result<(), EspError> {
-        if self.is_running_as(bitrate, mode) {
-            return Ok(());
-        }
-        self.stop();
-        self.start(bitrate, mode)
+    pub fn reconfigure(&self, config: Config) -> Result<(), EspError> {
+        self.stop()?;
+        self.node.lock().unwrap().config = config;
+        Ok(())
     }
 
     /// Waits up to `timeout` for a received frame, or word that a transmission finished. `None`
@@ -812,8 +846,8 @@ impl Twai {
         let shared = &self.shared;
         Status {
             running: node.handle.is_some(),
-            bitrate: node.bitrate,
-            mode: node.mode,
+            bitrate: node.ran.map_or(0, |ran| ran.bitrate),
+            mode: node.ran.map_or(Mode::Normal, |ran| ran.mode),
             state: ok.then(|| State::from(status.state)),
             error_counters: ok.then_some((status.tx_error_count.into(), status.rx_error_count.into())),
             rx_frames: count(&shared.rx_frames),
@@ -948,7 +982,8 @@ impl Drop for Twai {
 }
 
 /// Creates, hooks up and enables a node.
-fn start_node(tx_gpio: i32, rx_gpio: i32, bitrate: u32, mode: Mode, filters: &Filters, shared: &Shared) -> Result<twai_node_handle_t, EspError> {
+fn start_node(tx_gpio: i32, rx_gpio: i32, node_config: &Config, shared: &Shared) -> Result<twai_node_handle_t, EspError> {
+    let (bitrate, mode, filters) = (node_config.bitrate, node_config.mode, &node_config.filters);
     // SAFETY: a plain C struct for which all-zero is a valid default.
     let mut config: twai_onchip_node_config_t = unsafe { core::mem::zeroed() };
     config.io_cfg.tx = tx_gpio;
@@ -1216,7 +1251,7 @@ unsafe extern "C" fn on_error(_handle: twai_node_handle_t, event: *const twai_er
         }
         bit += 1;
     }
-    if !shared.report_bus_errors {
+    if !shared.report_bus_errors.load(Ordering::Relaxed) {
         return false;
     }
     // The first bus error flagged (bit 0 is lost arbitration, not an error).

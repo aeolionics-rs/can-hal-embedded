@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use can_hal::{CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents};
-use can_hal_esp_idf::{ConfirmedChannel, Mode, now_us};
+use can_hal_esp_idf::{ConfirmedChannel, now_us};
 
 mod common;
 
@@ -41,7 +41,7 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     let twai = Arc::new(common::twai());
-    twai.start(250_000, Mode::Normal)?;
+    twai.start()?;
     // One at a time: only the frame in the controller's buffer can be taken back.
     let mut channel = ConfirmedChannel::new(twai.clone(), 1);
     let mut kept = Kind::default();

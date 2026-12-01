@@ -14,7 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use can_hal::{CanFrame, CanId, ConfirmedTransmit, Event, Failure, Outcome, ReceiveEvents};
-use can_hal_esp_idf::{ConfirmedChannel, Mode, TX_SLOTS, Twai};
+use can_hal_esp_idf::{Config, ConfirmedChannel, Mode, TX_SLOTS, Twai};
 
 mod common;
 
@@ -34,7 +34,7 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     let twai = Arc::new(common::twai());
-    twai.start(250_000, Mode::Normal)?;
+    twai.start()?;
     let id = CanId::new_extended(SENDS).expect("a 29-bit identifier");
     let frame = CanFrame::new(id, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x08]).expect("8 bytes");
     let (mut sent, mut abandoned, mut wrong) = (0, 0, 0);
@@ -42,8 +42,10 @@ fn main() -> anyhow::Result<()> {
         // The frames the restart abandons are reported as such, at once.
         let mut channel = in_flight(&twai, &frame)?;
         thread::sleep(Duration::from_millis(2));
-        twai.reconfigure(250_000, Mode::ListenOnly)?;
-        twai.reconfigure(250_000, Mode::Normal)?;
+        twai.reconfigure(Config::new(250_000).with_mode(Mode::ListenOnly))?;
+        twai.start()?;
+        twai.reconfigure(Config::new(250_000))?;
+        twai.start()?;
         let mut reports = 0;
         while let Some(event) = channel.try_receive_event()? {
             match event {

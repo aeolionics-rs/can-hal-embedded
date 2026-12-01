@@ -14,7 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use can_hal::{CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents, TryTransmitError};
-use can_hal_esp_idf::{ConfirmedChannel, Mode, TX_SLOTS, Twai, now_us};
+use can_hal_esp_idf::{ConfirmedChannel, TX_SLOTS, Twai, now_us};
 
 mod common;
 
@@ -51,7 +51,7 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     let twai = Arc::new(common::twai());
-    twai.start(250_000, Mode::Normal)?;
+    twai.start()?;
     thread::sleep(BREAK);
     let (sent, rate) = spell(&twai, TX_SLOTS)?;
     log::info!("all slots: {sent} frames sent, {rate:.0} a second");

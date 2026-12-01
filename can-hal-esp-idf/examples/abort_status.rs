@@ -42,7 +42,7 @@ mod s3 {
     use std::time::{Duration, Instant};
 
     use can_hal::{CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents};
-    use can_hal_esp_idf::{ConfirmedChannel, Mode, now_us};
+    use can_hal_esp_idf::{ConfirmedChannel, now_us};
     use esp_idf_svc::sys::DR_REG_TWAI_BASE;
 
     use crate::common;
@@ -78,7 +78,7 @@ mod s3 {
         esp_idf_svc::log::EspLogger::initialize_default();
         std::thread::sleep(Duration::from_secs(3));
         let twai = Arc::new(common::twai());
-        twai.start(250_000, Mode::Normal)?;
+        twai.start()?;
         // One at a time: only the frame in the controller's buffer can be taken back.
         let mut channel = ConfirmedChannel::new(twai.clone(), 1);
         // Per case, (status after the abort, report) to how many.

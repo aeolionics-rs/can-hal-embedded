@@ -27,7 +27,7 @@
 //! let timing = BitTiming::solve(48_000_000, 500_000, SamplePoint::from_per_mille(875))?;
 //! let mut can = Can::new(peripheral, &STATE, Config::new(timing))?;
 //! // Unmask the controller's interrupt, whose handler calls STATE.on_interrupt().
-//! can.start();
+//! can.start()?;
 //! ```
 
 #![no_std]
@@ -358,15 +358,23 @@ impl<C: Clock, const N: usize> Can<C, N> {
 
     /// Leaves initialisation mode. The controller joins the bus once it has
     /// seen it idle (11 recessive bits); in silent loopback, at once.
-    pub fn start(&mut self) {
+    /// [`is_synchronized`](Self::is_synchronized) says when it has.
+    ///
+    /// # Errors
+    ///
+    /// None yet: bxCAN acknowledges leaving initialisation only on joining
+    /// the bus, which isn't waited for here. It returns a `Result` as
+    /// can-hal-fdcan's and pic32c-hal's `start` do.
+    pub fn start(&mut self) -> Result<(), Error> {
         self.registers().mcr.modify(|mcr| mcr & !MCR_INRQ);
+        Ok(())
     }
 
     /// A read-only view of the channel's error state, to read it without
     /// the channel.
     #[must_use]
-    pub const fn status(&self) -> Status {
-        Status { regs: self.regs }
+    pub const fn status(&self) -> Status<C, N> {
+        Status { regs: self.regs, state: self.state }
     }
 
     /// Whether the controller has joined the bus since [`start`](Self::start).
@@ -650,17 +658,30 @@ impl<C: Clock, const N: usize> BusStatus for Can<C, N> {
 
 /// A read-only view of a channel's error state, for code that doesn't hold
 /// the channel: a USB control handler answering a request for it, say. It
-/// only reads the error status register.
-#[derive(Clone, Copy)]
-pub struct Status {
+/// reads the error status through the channel's state, so that a change it
+/// sees is reported as an event, as a change the interrupt handler sees is.
+pub struct Status<C: Clock + 'static, const N: usize> {
     regs: Regs,
+    state: &'static State<C, N>,
 }
 
-impl BusStatus for Status {
+impl<C: Clock, const N: usize> Clone for Status<C, N> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C: Clock, const N: usize> Copy for Status<C, N> {}
+
+impl<C: Clock, const N: usize> BusStatus for Status<C, N> {
     type Error = Error;
 
     fn bus_state(&self) -> Result<BusState, Error> {
-        Ok(state::bus_state(self.regs.get().esr.read()))
+        let regs = self.regs;
+        Ok(self.state.with(|inner| {
+            inner.update_bus_state(regs.get());
+            inner.bus_state
+        }))
     }
 
     fn error_counters(&self) -> Result<ErrorCounters, Error> {

@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use can_hal::{CanFrame, ConfirmedTransmit, Event, ReceiveEvents};
-use can_hal_esp_idf::{ConfirmedChannel, Mode};
+use can_hal_esp_idf::ConfirmedChannel;
 use esp_idf_svc::sys::{esp_reset_reason, esp_reset_reason_t_ESP_RST_PANIC};
 
 mod common;
@@ -28,7 +28,7 @@ const WAIT: Duration = Duration::from_millis(100);
 /// Sends one frame, waits to hear it finished, and stops the controller `settle` later.
 fn round(frame: &CanFrame, settle: Option<Duration>) -> anyhow::Result<()> {
     let twai = Arc::new(common::twai());
-    twai.start(250_000, Mode::Normal)?;
+    twai.start()?;
     let mut channel = ConfirmedChannel::new(twai.clone(), 1);
     channel.try_transmit(frame).map_err(|e| anyhow::anyhow!("{e}"))?;
     // A wait can end early, as a wake does, so it waits on to its own end.

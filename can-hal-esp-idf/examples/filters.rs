@@ -78,8 +78,8 @@ fn extended(id: u32) -> CanFrame {
 
 /// Restarts the controller with the filters set since.
 fn restart(twai: &can_hal_esp_idf::Twai) -> anyhow::Result<()> {
-    twai.stop();
-    twai.start(BITRATE, Mode::Loopback)?;
+    twai.stop()?;
+    twai.start()?;
     Ok(())
 }
 
@@ -88,9 +88,9 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("filters: the controller holds {FILTERS}");
     let range = Filter::new(CanId::new_extended(0x1CFF_0000).expect("29 bits"), 0x1FFF_FF00);
-    let config = Config::default().with_filters(std::slice::from_ref(&range))?;
-    let twai = Arc::new(common::twai_with(&config));
-    twai.start(BITRATE, Mode::Loopback)?;
+    let config = Config::new(BITRATE).with_mode(Mode::Loopback).with_filters(std::slice::from_ref(&range))?;
+    let twai = Arc::new(common::twai_with(config));
+    twai.start()?;
     let mut channel = ConfirmedChannel::new(twai.clone(), TX_SLOTS);
     let mut failures = 0;
 
@@ -107,7 +107,7 @@ fn main() -> anyhow::Result<()> {
         log::error!("{} filters weren't refused", FILTERS + 1);
         failures += 1;
     }
-    if Config::default().with_filters(&too_many).is_ok() {
+    if Config::new(BITRATE).with_filters(&too_many).is_ok() {
         log::error!("{} filters weren't refused by the configuration", FILTERS + 1);
         failures += 1;
     }

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use can_hal::{BusErrorKind, BusState, CanFrame, CanId, ConfirmedTransmit, Event, Failure, Outcome, ReceiveEvents, Recover, Statistics, TransmitId};
-use can_hal_esp_idf::{Config, ConfirmedChannel, Mode, Twai};
+use can_hal_esp_idf::{Config, ConfirmedChannel, Twai};
 use esp_idf_svc::hal::gpio::{AnyInputPin, AnyOutputPin};
 
 const TX: u8 = pin(option_env!("ESP_TWAI_EVENTS_TX"), 7);
@@ -127,8 +127,8 @@ fn check(passed: &mut u32, total: &mut u32, what: &str, good: bool) {
 fn channel(tx: u8, rx: u8, bus_errors: bool) -> anyhow::Result<ConfirmedChannel> {
     // SAFETY: this example uses the pins for nothing else, one at a time.
     let (tx_pin, rx_pin) = unsafe { (AnyOutputPin::steal(tx), AnyInputPin::steal(rx)) };
-    let twai = Arc::new(Twai::new(tx_pin, rx_pin, &Config::default().with_bus_errors(bus_errors)));
-    twai.start(BITRATE, Mode::Normal)?;
+    let twai = Arc::new(Twai::new(tx_pin, rx_pin, Config::new(BITRATE).with_bus_errors(bus_errors)));
+    twai.start()?;
     if rx != tx {
         // RX recessive with nothing driving it.
         // SAFETY: a pull-up on a pin this example holds.
@@ -167,7 +167,7 @@ fn to_bus_off(passed: &mut u32, total: &mut u32, phase: u8, bus_errors: bool) ->
     } else {
         check(passed, total, "   no bus error reported, but counted", seen.bus_errors == 0 && counted > 0);
     }
-    channel.twai().stop();
+    channel.twai().stop()?;
     Ok(())
 }
 
@@ -185,7 +185,7 @@ fn unacknowledged(passed: &mut u32, total: &mut u32) -> anyhow::Result<()> {
     check(passed, total, "   acknowledgement errors, all of them", seen.bus_errors > 0 && seen.of_kind == seen.bus_errors && seen.bus_errors <= counted);
     check(passed, total, "   the warning set and error passive, not bus-off", seen.first_warning == Some(true) && seen.passive && !seen.bus_off);
     check(passed, total, "   the frame aborted", matches!(seen.outcome, Some(Outcome::Aborted(_))));
-    channel.twai().stop();
+    channel.twai().stop()?;
     Ok(())
 }
 

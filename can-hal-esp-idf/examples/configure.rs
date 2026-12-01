@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Starting and restarting the controller ([`Twai::reconfigure`](can_hal_esp_idf::Twai::reconfigure)),
+//! Starting and restarting the controller ([`Twai::reconfigure`](can_hal_esp_idf::Twai::reconfigure), then `start`),
 //! with the confirmed channel across it, on a live bus: a controller that starts stopped, a bitrate
 //! it can't run (which never reaches the bus), frames seen home before a restart, as a sender
 //! changing settings waits for their reports, and one left in the controller when it stops, which
@@ -14,7 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use can_hal::{CanFrame, CanId, ConfirmedTransmit, Event, Failure, Outcome, ReceiveEvents, TransmitId, TryTransmitError};
-use can_hal_esp_idf::{ConfirmedChannel, Frame, Mode};
+use can_hal_esp_idf::{Config, ConfirmedChannel, Frame, Mode, Twai};
+use esp_idf_svc::sys::EspError;
 
 mod common;
 
@@ -35,6 +36,12 @@ fn reports(channel: &mut ConfirmedChannel, count: usize) -> anyhow::Result<Vec<(
         }
     }
     Ok(reports)
+}
+
+/// Sets the controller up with `config` and starts it.
+fn restart(twai: &Twai, config: Config) -> Result<(), EspError> {
+    twai.reconfigure(config)?;
+    twai.start()
 }
 
 fn check(what: &str, good: bool) {
@@ -59,20 +66,22 @@ fn main() -> anyhow::Result<()> {
     check("retry refused, stopped", twai.retry(0).is_err());
     check("recovery refused, stopped", twai.recover().is_err());
 
-    let result = twai.reconfigure(IMPOSSIBLE, Mode::ListenOnly);
+    let listen = Config::new(BITRATE).with_mode(Mode::ListenOnly);
+    let impossible = Config::new(IMPOSSIBLE).with_mode(Mode::ListenOnly);
+    let result = restart(&twai, impossible);
     log::info!("first start at an impossible bitrate: {result:?}");
     check("fails, and stays stopped", result.is_err() && !twai.status().running);
 
-    let result = twai.reconfigure(BITRATE, Mode::ListenOnly);
+    let result = restart(&twai, listen);
     check("starts from stopped", result.is_ok() && twai.is_running_as(BITRATE, Mode::ListenOnly));
 
-    check("as asked already", twai.reconfigure(BITRATE, Mode::ListenOnly).is_ok());
+    check("started already", twai.start().is_ok() && twai.is_running_as(BITRATE, Mode::ListenOnly));
 
-    let result = twai.reconfigure(IMPOSSIBLE, Mode::ListenOnly);
+    let result = restart(&twai, impossible);
     log::info!("restart at an impossible bitrate: {result:?}");
     check("fails, and goes back to how it ran", result.is_err() && twai.is_running_as(BITRATE, Mode::ListenOnly));
 
-    let result = twai.reconfigure(BITRATE, Mode::Normal);
+    let result = restart(&twai, Config::new(BITRATE));
     check("normal", result.is_ok() && twai.is_running_as(BITRATE, Mode::Normal));
 
     let mut channel = ConfirmedChannel::new(twai.clone(), 3);
@@ -82,16 +91,16 @@ fn main() -> anyhow::Result<()> {
     log::info!("frames in the controller before a restart: {seen:?}");
     let sent = seen.iter().map(|(id, _)| *id).collect::<Vec<_>>() == handed && seen.iter().all(|(_, outcome)| matches!(outcome, Outcome::Sent(_)));
     check("those it had, sent and reported in order, first", sent);
-    check("restarts listening", twai.reconfigure(BITRATE, Mode::ListenOnly).is_ok());
+    check("restarts listening", restart(&twai, listen).is_ok());
     // Room, though listening it can't send: the driver refuses the frame, not the channel.
     check("room after it", !matches!(channel.try_transmit(&frame), Err(TryTransmitError::Full)));
 
-    twai.reconfigure(BITRATE, Mode::Normal)?;
+    restart(&twai, Config::new(BITRATE))?;
     let mut channel = ConfirmedChannel::new(twai.clone(), 1);
     let left = channel.try_transmit(&frame).map_err(|e| anyhow::anyhow!("{e}"))?;
     // As if it never finished, as a frame nobody acknowledges doesn't.
-    twai.stop();
-    twai.reconfigure(BITRATE, Mode::ListenOnly)?;
+    twai.stop()?;
+    restart(&twai, listen)?;
     let seen = reports(&mut channel, 1)?;
     log::info!("a frame that won't finish: {seen:?}");
     check("given up on, not said to be sent", seen == [(left, Outcome::Failed(Failure::Unconfirmed))]);

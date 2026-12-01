@@ -50,9 +50,9 @@ fn main() -> anyhow::Result<()> {
     // Time for the USB console to come back after the reset.
     thread::sleep(Duration::from_secs(3));
     let nobody = Filter::new(CanId::new_extended(NOBODY).expect("29 bits"), 0x1FFF_FFFF);
-    let config = Config::default().with_filters(std::slice::from_ref(&nobody))?;
-    let twai: Arc<Twai> = Arc::new(common::twai_with(&config));
-    twai.start(BITRATE, Mode::ListenOnly)?;
+    let config = Config::new(BITRATE).with_mode(Mode::ListenOnly).with_filters(std::slice::from_ref(&nobody))?;
+    let twai: Arc<Twai> = Arc::new(common::twai_with(config));
+    twai.start()?;
     let mut channel = ConfirmedChannel::new(twai.clone(), 1);
     let short = Duration::from_millis(300);
     let mut passed = 0;

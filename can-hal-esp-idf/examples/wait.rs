@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use can_hal::{AsyncReceiveEvents, CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents};
 use can_hal_esp_idf::executor::{Timer, block_on};
-use can_hal_esp_idf::{ConfirmedChannel, Mode, now_us};
+use can_hal_esp_idf::{Config, ConfirmedChannel, Mode, now_us};
 
 mod common;
 
@@ -67,8 +67,8 @@ fn check(passed: &mut u32, total: &mut u32, what: &str, good: bool) {
 fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    let twai = Arc::new(common::twai());
-    twai.start(BITRATE, Mode::Loopback)?;
+    let twai = Arc::new(common::twai_with(Config::new(BITRATE).with_mode(Mode::Loopback)));
+    twai.start()?;
     let mut channel = ConfirmedChannel::new(twai.clone(), 1);
     let (mut passed, mut total) = (0, 0);
 
@@ -94,7 +94,7 @@ fn main() -> anyhow::Result<()> {
     let in_order = matches!(&a, Event::Received(heard) if heard.frame().data() == [0xA2]) && matches!(b, Event::Transmitted { id, outcome: Outcome::Sent(_) } if id == second);
     check(&mut passed, &mut total, "3. next_event takes the frame heard back, then its report", in_order);
 
-    twai.stop();
+    twai.stop()?;
     if passed == total {
         log::info!("ok: done: {passed} of {total} passed");
     } else {

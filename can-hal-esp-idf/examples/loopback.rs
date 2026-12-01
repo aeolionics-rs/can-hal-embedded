@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use can_hal::{CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents, TryTransmitError};
-use can_hal_esp_idf::{ConfirmedChannel, Mode, TX_SLOTS};
+use can_hal_esp_idf::{Config, ConfirmedChannel, Mode, TX_SLOTS};
 
 mod common;
 
@@ -22,8 +22,8 @@ const LIMIT: Duration = Duration::from_secs(5);
 fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    let twai = Arc::new(common::twai());
-    twai.start(250_000, Mode::Loopback)?;
+    let twai = Arc::new(common::twai_with(Config::new(250_000).with_mode(Mode::Loopback)));
+    twai.start()?;
     let mut channel = ConfirmedChannel::new(twai.clone(), TX_SLOTS);
     let frames: Vec<CanFrame> = (0u8..8).map(|i| CanFrame::new(CanId::new_extended(0x18EA_FF00 | u32::from(i)).expect("29 bits"), &[i; 8]).expect("8 bytes")).collect();
     let (mut next, mut handed) = (0, VecDeque::new());

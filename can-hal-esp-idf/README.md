@@ -17,8 +17,10 @@ than its buffer's length, so such a frame is handed over with the DLC alone, and
   four transmit slots, and a frame that fails is sent again. The queue keeps room for word of
   every frame handed over: a frame received is dropped and counted rather than take it, and a
   frame is refused rather than handed over without it. A stop tells of the frames it abandons.
-  `wait` blocks until there is something to receive and leaves it there, for an executor to sleep
-  on. Its bit timing is can-common's solver's, at ESP-IDF's sample points: the most quanta that
+  Its life cycle is the ST and Microchip drivers': `new` with a `Config` (bitrate, mode, filters,
+  queue length) leaves it stopped, `start` and `stop` it, and `reconfigure` with another `Config`,
+  which leaves it stopped. `wait` blocks until there is something to receive and leaves it there,
+  for an executor to sleep on. Its bit timing is can-common's solver's, at ESP-IDF's sample points: the most quanta that
   reach the sample point, and a sync jump width as wide as phase segment 2 rather than ESP-IDF's
   half of it. On the S3 at 250 kbit/s, ESP-IDF's one quantum (200 ns) left the controller flagging
   about one frame in 300 that the rest of a bus had taken.
@@ -71,7 +73,7 @@ drives a bus it is wired to; on a live bus use `onbus`, which listens first and 
 proprietary frames. `pins` only reads the two pins, with a pull-up, and says which carries the bus's
 traffic. `idle` holds TX high and does nothing else, so a reset doesn't run a test on the bus. `rate` measures
 the back-to-back rate; `restart` and `stop` stop the controller under traffic and just after a frame
-finished, the second to check on espressif/esp-idf#18803, which ESP-IDF fixed in v6.1.1. `configure` starts and restarts it (`Twai::reconfigure`), with a bitrate it can't
+finished, the second to check on espressif/esp-idf#18803, which ESP-IDF fixed in v6.1.1. `configure` starts and restarts it (`Twai::reconfigure`, then `start`), with a bitrate it can't
 run, frames seen home through the confirmed channel first, and one left in it, which the channel gives up
 on. A
 firmware using this crate has one `Twai` on this chip, as the crate's register reads are
