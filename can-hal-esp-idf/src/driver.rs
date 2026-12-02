@@ -237,8 +237,10 @@ pub enum Received {
     BusError(BusErrorKind),
 }
 
-/// The controller's configuration, state and counts since it was created.
+/// The controller's configuration, state and counts since it was created. Only the driver makes
+/// one ([`Twai::status`]), and it may gain fields.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Status {
     /// Whether it is started. Its bitrate and mode are those it last started with, 0 and normal if
     /// it never has: not those of a [`reconfigure`](Twai::reconfigure) since.
@@ -264,10 +266,23 @@ pub struct Status {
     pub form: u64,
     pub stuff: u64,
     pub ack: u64,
+    /// Bus errors the driver flags as none of those: a CRC error, and on an ESP32-S3, an error of
+    /// its controller's "other" kind outside the acknowledgement slot. With `bit`, `form`, `stuff`
+    /// and `ack`, the bus errors, arbitration lost not among them.
+    pub other: u64,
     /// Receive FIFO overruns, and how deep the FIFO was at each frame read (1 to 4, and 5 or
     /// more).
     pub overruns: u64,
     pub fifo_depths: [u64; 5],
+}
+
+impl Status {
+    /// The bus errors by kind, added up: `bit`, `form`, `stuff`, `ack` and `other`, arbitration lost
+    /// not among them, as can-hal's [`BusStatistics::bus_errors`](can_hal::BusStatistics).
+    #[must_use]
+    pub const fn bus_error_total(&self) -> u64 {
+        self.bit + self.form + self.stuff + self.ack + self.other
+    }
 }
 
 /// A received frame as copied out of the interrupt handler.
@@ -363,6 +378,8 @@ struct Shared {
     form_err: AtomicU32,
     stuff_err: AtomicU32,
     ack_err: AtomicU32,
+    /// Bus errors flagged as none of those kinds.
+    other_err: AtomicU32,
     /// Whether bus errors are put in the queue too ([`Config::bus_errors`]), as of the last start.
     report_bus_errors: AtomicBool,
     overruns: AtomicU32,
@@ -458,6 +475,7 @@ impl Twai {
             form_err: AtomicU32::new(0),
             stuff_err: AtomicU32::new(0),
             ack_err: AtomicU32::new(0),
+            other_err: AtomicU32::new(0),
             report_bus_errors: AtomicBool::new(config.bus_errors),
             overruns: AtomicU32::new(0),
             fifo_depths: Default::default(),
@@ -861,6 +879,7 @@ impl Twai {
             form: count(&shared.form_err),
             stuff: count(&shared.stuff_err),
             ack: count(&shared.ack_err),
+            other: count(&shared.other_err),
             overruns: count(&shared.overruns),
             fifo_depths: shared.fifo_depths.each_ref().map(count),
         }
@@ -1234,8 +1253,9 @@ unsafe extern "C" fn on_tx_done(_handle: twai_node_handle_t, event: *const twai_
 }
 
 /// Called from the driver's interrupt on a bus error or arbitration lost: counts each kind
-/// flagged, and, when bus errors are reported and there is room to spare, queues the first kind
-/// of bus error flagged.
+/// flagged, or a bus error of another kind when none is (the driver flags at most one kind of bus
+/// error, and has no flag for a CRC error), and, when bus errors are reported and there is room to
+/// spare, queues the first kind of bus error flagged.
 #[unsafe(link_section = ".iram1.esp_twai_on_error")]
 unsafe extern "C" fn on_error(_handle: twai_node_handle_t, event: *const twai_error_event_data_t, ctx: *mut c_void) -> bool {
     // SAFETY: as in `on_rx_done`; `event` is valid for the call, and the flags are a union of the
@@ -1250,6 +1270,9 @@ unsafe extern "C" fn on_error(_handle: twai_node_handle_t, event: *const twai_er
             counters[bit].fetch_add(1, Ordering::Relaxed);
         }
         bit += 1;
+    }
+    if flags & ((1 << counters.len()) - 1) == 0 {
+        shared.other_err.fetch_add(1, Ordering::Relaxed);
     }
     if !shared.report_bus_errors.load(Ordering::Relaxed) {
         return false;
