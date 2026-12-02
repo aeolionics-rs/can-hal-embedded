@@ -37,7 +37,8 @@
 //!   still, and is reported as [`Event::ErrorWarning`]: set in it, error passive and bus-off.
 //! - **Bus errors**, when the controller's [`Config::bus_errors`](crate::driver::Config) asks,
 //!   are reported as [`Event::BusError`], the driver telling bit, form, stuff and acknowledgement
-//!   errors apart.
+//!   errors apart. [`Statistics`] counts them whether reported or not, with those the driver flags
+//!   as none of these (a CRC error among them), which aren't reported; and lost arbitration apart.
 //! - **Its frames** are can-hal's: [`CanFrame`] for a classic bus, data and remote frames, each
 //!   with its DLC; or [`can_hal::Frame`] on a controller that has CAN FD (the ESP32-S31's), classic
 //!   or FD. A frame the channel's type can't carry (an FD frame, to a `CanFrame` channel) is passed
@@ -489,7 +490,8 @@ impl<F: ChannelFrame> Statistics for ConfirmedChannel<F> {
         statistics.rx_dropped = Some(status.dropped.wrapping_add(self.passed_over));
         statistics.rx_overruns = Some(status.overruns);
         statistics.arbitration_lost = Some(status.arbitration_lost);
-        statistics.bus_errors = status.bus_errors;
+        // By kind, when the driver's own count is there: that one has arbitration lost among them.
+        statistics.bus_errors = status.bus_errors.is_some().then(|| status.bus_error_total());
         statistics.tx_failed = Some(status.tx_failed);
         Ok(statistics)
     }
