@@ -112,7 +112,7 @@ impl<C: Clock, const N: usize> Default for State<C, N> {
 }
 
 impl<T: Clone, const N: usize> Inner<T, N> {
-    fn handle(&mut self, r: &RegisterBlock, now: &T) {
+    pub(crate) fn handle(&mut self, r: &RegisterBlock, now: &T) {
         let mut happened: [Option<(u16, Happening)>; MAX_HAPPENINGS] = [const { None }; MAX_HAPPENINGS];
         let mut count = 0;
 

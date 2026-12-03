@@ -55,7 +55,7 @@ use can_common::queue::Queue;
 use order::{MAILBOXES, Outstanding};
 use registers::{
     BTR_LBKM, BTR_SILM, FMR_FINIT, IER_BOFIE, IER_EPVIE, IER_ERRIE, IER_EWGIE, IER_FMPIE0, IER_FMPIE1, IER_FOVIE0, IER_FOVIE1, IER_LECIE, IER_TMEIE, IR_TXRQ, MCR_INRQ, MCR_NART, MCR_SLEEP, MCR_TTCM, MCR_TXFP, MSR_INAK, MSR_SLAK, RFR_FMP, RFR_FOVR,
-    RFR_RFOM, Reg, RegisterBlock, Regs, tsr_abrq, tsr_tme,
+    RFR_RFOM, Reg, RegisterBlock, Regs, tsr_abrq, tsr_rqcp, tsr_tme,
 };
 pub use registers::{FILTER_BANKS, MAX_FILTER_BANKS};
 use registers::{FR_EXID_SHIFT, FR_IDE, FR_STID_SHIFT};
@@ -514,7 +514,25 @@ impl<C: Clock, const N: usize> ConfirmedTransmit<CanFrame> for Can<C, N> {
         let regs = self.regs;
         self.state.with(|inner| {
             let r = regs.get();
-            let tsr = r.tsr.read();
+            // A mailbox empties as its transmission finishes, before the
+            // interrupt that reports it, which this critical section holds
+            // off. Requesting a transmission in it would clear RQCP and TXOK,
+            // and the finished one would never be reported: the next to finish
+            // in that mailbox would be taken for it. So the mailbox is chosen
+            // from a read of TSR that shows nothing finished unhandled. Each
+            // pass handles what had finished; only a mailbox still sending can
+            // finish meanwhile, so there are at most four.
+            let finished = tsr_rqcp(0) | tsr_rqcp(1) | tsr_rqcp(2);
+            let mut tsr = r.tsr.read();
+            if tsr & finished != 0 {
+                while tsr & finished != 0 {
+                    inner.handle(r, &C::now());
+                    tsr = r.tsr.read();
+                }
+                if let Some(waker) = inner.waker.take() {
+                    waker.wake();
+                }
+            }
             if inner.outstanding.is_full() || tsr & (tsr_tme(0) | tsr_tme(1) | tsr_tme(2)) == 0 {
                 return Err(TryTransmitError::Full);
             }
