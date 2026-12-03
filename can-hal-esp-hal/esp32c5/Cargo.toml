@@ -31,5 +31,9 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 
+[lints.cargo]
+# Fail the build, not warn, on a dependency the program never uses.
+unused_dependencies = "deny"
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
