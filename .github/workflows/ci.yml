@@ -30,6 +30,10 @@ jobs:
         if: ${{ env.DEPS_TOKEN != '' }}
         run: git config --global url."https://x-access-token:${DEPS_TOKEN}@github.com/aeolionics-rs/".insteadOf "https://github.com/aeolionics-rs/"
       - run: rustup toolchain install
+      # The drivers with default features and no target flags: with cargo's unused_dependencies lint denied in
+      # Cargo.toml, this fails on a dependency that only the tests use, which the --all-targets
+      # step counts as used.
+      - run: cargo check -p can-hal-bxcan -p can-hal-fdcan
       - run: cargo clippy -p can-hal-bxcan -p can-hal-fdcan --all-targets -- -D warnings
       - run: cargo test -p can-hal-bxcan -p can-hal-fdcan
 

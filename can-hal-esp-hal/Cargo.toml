@@ -34,5 +34,9 @@ nb = "1.1"
 # branch, the only place its `canfd` driver is yet. Both drivers are unstable.
 esp-hal = { version = "1.2", features = ["unstable"] }
 
+[lints.cargo]
+# Fail the build, not warn, on a dependency the library never uses.
+unused_dependencies = "deny"
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
