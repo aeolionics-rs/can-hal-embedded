@@ -11,7 +11,7 @@ publish = false
 
 [dependencies]
 can-hal-esp-hal = { path = "..", features = ["esp32s3"] }
-can-hal = { version = "0.4.3", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs", default-features = false }
+can-hal = { version = "0.5", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs", default-features = false }
 esp-hal = { version = "1.2", features = ["esp32s3", "unstable"] }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"] }
 esp-backtrace = { version = "0.20", features = ["esp32s3", "panic-handler", "println"] }

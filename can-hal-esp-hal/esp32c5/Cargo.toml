@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 can-hal-esp-hal = { path = "..", features = ["esp32c5"] }
-can-hal = { version = "0.4.3", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs", default-features = false }
+can-hal = { version = "0.5", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs", default-features = false }
 esp-hal = { version = "1.2", features = ["esp32c5", "unstable"] }
 esp-bootloader-esp-idf = { git = "https://github.com/esp-rs/esp-hal", rev = "30901fac5ac033b4116542d847265346eabc0052", features = ["esp32c5"] }
 esp-backtrace = { git = "https://github.com/esp-rs/esp-hal", rev = "30901fac5ac033b4116542d847265346eabc0052", features = ["esp32c5", "panic-handler", "println"] }
