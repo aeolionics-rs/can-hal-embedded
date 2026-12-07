@@ -15,9 +15,9 @@ use crate::Clock;
 use crate::frame::{self, Words};
 use crate::order::{MAILBOXES, Outstanding, outcome};
 use crate::registers::{ESR_BOFF, ESR_EPVF, ESR_EWGF, ESR_LEC_SHIFT, LEC_SOFTWARE, MSR_ERRI, RFR_FMP, RFR_FOVR, RFR_RFOM, RegisterBlock, Regs, tsr_abrq, tsr_alst, tsr_rqcp, tsr_terr, tsr_txok};
+use can_common::Counts;
 use can_common::ordering::Cause;
 use can_common::queue::Queue;
-use can_common::{Counts, Warning};
 
 /// The state a [`Can`](crate::Can) channel shares with its interrupt handler,
 /// with room for `N` events. Declare one per controller as a `static`, give it
@@ -43,9 +43,9 @@ pub(crate) struct Inner<T, const N: usize> {
     pub(crate) report_bus_errors: bool,
     /// The filter banks in use.
     pub(crate) filter_banks: usize,
-    /// Whether an error counter is at the warning level, as last read and
-    /// as last reported.
-    warning: Warning,
+    /// The bus state last queued as an event: a change waits until there is
+    /// room for it, merged with any change meanwhile.
+    reported: BusState,
 }
 
 /// Something that happened, with the bit-time stamp of its start of frame.
@@ -79,7 +79,7 @@ impl<C: Clock, const N: usize> State<C, N> {
                 waker: None,
                 report_bus_errors: false,
                 filter_banks: 0,
-                warning: Warning::new(),
+                reported: BusState::ErrorActive,
                 counts: Counts::new(),
             })),
         }
@@ -219,8 +219,8 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             r.esr.write(LEC_SOFTWARE << ESR_LEC_SHIFT);
             self.counts.bus_error();
             // Left out first when room is short: after the reports, a change
-            // of state or warning, and received frames.
-            if self.report_bus_errors && self.events.free() > self.outstanding.len() + 3 {
+            // of state, and received frames.
+            if self.report_bus_errors && self.events.free() > self.outstanding.len() + 2 {
                 let _ = self.events.push(Event::BusError(kind));
             }
         }
@@ -235,28 +235,25 @@ impl<T: Clone, const N: usize> Inner<T, N> {
                 self.counts.failed();
             }
             // There is always room: received frames leave space for every
-            // outstanding report, a change of bus state and of warning.
+            // outstanding report and a change of bus state.
             let _ = self.events.push(Event::Transmitted { id, outcome });
         }
     }
 
     fn push_received(&mut self, frame: CanFrame, now: &T) {
         self.counts.received();
-        if self.events.free() > self.outstanding.len() + 2 {
+        if self.events.free() > self.outstanding.len() + 1 {
             let _ = self.events.push(Event::Received(Timestamped::new(frame, now.clone())));
         } else {
             self.counts.dropped();
         }
     }
 
-    /// Reads the error state, queuing a change of it or of the warning
-    /// level. On going bus-off, the controller would hold its transmissions
-    /// until it recovers; they are aborted instead, and so reported as given
-    /// up.
+    /// Reads the error state, queuing a change of it. On going bus-off, the
+    /// controller would hold its transmissions until it recovers; they are
+    /// aborted instead, and so reported as given up.
     pub(crate) fn update_bus_state(&mut self, r: &RegisterBlock) {
-        let esr = r.esr.read();
-        self.warning.update(esr & ESR_EWGF != 0);
-        let state = bus_state(esr);
+        let state = bus_state(r.esr.read());
         if state != BusState::BusOff {
             self.recovering = false;
         }
@@ -267,26 +264,24 @@ impl<T: Clone, const N: usize> Inner<T, N> {
                     r.tsr.write(tsr_abrq(usize::from(mailbox)));
                 }
             }
-            let _ = self.events.push(Event::BusStateChanged(state));
         }
-        self.report_warning();
+        self.report_bus_state();
     }
 
-    /// Queues the warning level if it has changed since last reported, and
-    /// there is room for it beside the outstanding reports and a change of
-    /// state; otherwise it waits for the next look, merged with any change
-    /// meanwhile.
-    fn report_warning(&mut self) {
-        if self.events.free() > self.outstanding.len() + 1
-            && let Some(level) = self.warning.take_change()
-        {
-            let _ = self.events.push(Event::ErrorWarning(level));
+    /// Queues the bus state if it has changed since last reported, and there
+    /// is room for it beside the outstanding reports; otherwise it waits for
+    /// the next look, merged with any change meanwhile.
+    fn report_bus_state(&mut self) {
+        if self.reported != self.bus_state && self.events.free() > self.outstanding.len() {
+            self.reported = self.bus_state;
+            let _ = self.events.push(Event::BusStateChanged(self.bus_state));
         }
     }
 
-    /// Forgets the warning level, as after a reset, without reporting it.
-    pub(crate) fn forget_warning(&mut self) {
-        self.warning.forget();
+    /// Forgets the bus state, as after a reset, without reporting it.
+    pub(crate) fn forget_bus_state(&mut self) {
+        self.bus_state = BusState::ErrorActive;
+        self.reported = BusState::ErrorActive;
     }
 
     pub(crate) fn take_id(&mut self) -> TransmitId {
@@ -315,6 +310,8 @@ pub(crate) const fn bus_state(esr: u32) -> BusState {
         BusState::BusOff
     } else if esr & ESR_EPVF != 0 {
         BusState::ErrorPassive
+    } else if esr & ESR_EWGF != 0 {
+        BusState::ErrorWarning
     } else {
         BusState::ErrorActive
     }

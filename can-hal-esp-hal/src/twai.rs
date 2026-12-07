@@ -351,14 +351,13 @@ impl<T: Clone, const N: usize> Inner<T, N> {
                 Err(_) => break,
             }
         }
-        let state = bus_state(twai);
+        let state = bus_state(twai, r.status().read().bits());
         if state == BusState::BusOff {
             // Going bus-off ends the transmission, unsent.
             let _ = shared.outstanding.give_up(SLOT, Cause::BusOff);
         }
         shared.report();
         shared.set_bus_state(state);
-        shared.set_warning(r.status().read().bits() & STATUS_ERROR_WARNING != 0);
     }
 }
 
@@ -380,12 +379,14 @@ const fn bus_error_kind(capture: u32) -> BusErrorKind {
     }
 }
 
-/// The controller's bus state.
-fn bus_state(twai: &Driver) -> BusState {
+/// The controller's bus state, with its status register reading `status`.
+fn bus_state(twai: &Driver, status: u32) -> BusState {
     if twai.is_bus_off() {
         BusState::BusOff
     } else if twai.transmit_error_count() >= ERROR_PASSIVE || twai.receive_error_count() >= ERROR_PASSIVE {
         BusState::ErrorPassive
+    } else if status & STATUS_ERROR_WARNING != 0 {
+        BusState::ErrorWarning
     } else {
         BusState::ErrorActive
     }
@@ -617,7 +618,8 @@ impl<C: Clock, const N: usize> BusStatus for Can<C, N> {
     type Error = Error;
 
     fn bus_state(&self) -> Result<BusState, Error> {
-        Ok(self.with(|twai, _, _| bus_state(twai)))
+        let controller = self.controller;
+        Ok(self.with(|twai, _, _| bus_state(twai, regs!(controller).status().read().bits())))
     }
 
     fn error_counters(&self) -> Result<ErrorCounters, Error> {

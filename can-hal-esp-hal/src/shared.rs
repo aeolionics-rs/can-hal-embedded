@@ -10,12 +10,12 @@
 //! transmission is refused ([`Shared::has_room`]) rather than be handed over
 //! without it. So each transmission gets its one [`Event::Transmitted`], as
 //! [`ConfirmedTransmit`](can_hal::ConfirmedTransmit) promises. Beyond that, a
-//! change of bus state comes first, then of the warning level, then frames
-//! received, and bus errors last.
+//! change of bus state comes first, then frames received, and bus errors
+//! last.
 
+use can_common::Counts;
 use can_common::ordering::{Cause, Done, Outstanding};
 use can_common::queue::Queue;
-use can_common::{Counts, Warning};
 use can_hal::{Abort, BusErrorKind, BusState, BusStatistics, Event, Failure, Outcome, Timestamped, TransmitId};
 
 /// The events of `N`, at most `SLOTS` transmissions in the controller at
@@ -29,9 +29,9 @@ pub(crate) struct Shared<F, T, const N: usize, const SLOTS: usize> {
     pub(crate) arbitration_lost: u32,
     /// Whether bus errors are reported as events.
     pub(crate) report_bus_errors: bool,
-    /// Whether an error counter is at the warning level, as last read and
-    /// as last reported.
-    warning: Warning,
+    /// The bus state last queued as an event: a change waits until there is
+    /// room for it, merged with any change meanwhile.
+    reported: BusState,
     /// The classic TWAI only: the frame in its one buffer was asked back, and whether the controller
     /// was seen to withdraw it before it started ([`twai`](crate::twai)'s `abort`).
     #[cfg(feature = "twai")]
@@ -62,7 +62,7 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
             counts: Counts::new(),
             arbitration_lost: 0,
             report_bus_errors: false,
-            warning: Warning::new(),
+            reported: BusState::ErrorActive,
             #[cfg(feature = "twai")]
             withdrawn: None,
             unconfirmed: None,
@@ -103,10 +103,10 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
     }
 
     /// A frame received at `time`: queued, or dropped and counted if only the
-    /// reports owed and a change of state and of warning have room.
+    /// reports owed and a change of state have room.
     pub(crate) fn received(&mut self, frame: F, time: T) {
         self.counts.received();
-        if self.spare(2) {
+        if self.spare(1) {
             // There's room, just checked.
             let _ = self.events.push(Event::Received(Timestamped::new(frame, time)));
         } else {
@@ -154,31 +154,18 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
     }
 
     /// The bus state now: a change is queued if there's room besides the
-    /// reports owed, and is readable with `BusStatus` either way.
+    /// reports owed, or else on a later call, merged with any change
+    /// meanwhile; it is readable with `BusStatus` either way.
     pub(crate) fn set_bus_state(&mut self, state: BusState) {
         #[cfg(feature = "canfd")]
         if state != BusState::BusOff {
             self.recovering = false;
         }
-        if state != self.bus_state {
-            self.bus_state = state;
-            if self.spare(0) {
-                // There's room, just checked.
-                let _ = self.events.push(Event::BusStateChanged(state));
-            }
-        }
-    }
-
-    /// Whether an error counter is at the warning level now: a change is
-    /// queued if there's room besides the reports owed and a change of
-    /// state, or else on a later call, merged with any change meanwhile.
-    pub(crate) fn set_warning(&mut self, level: bool) {
-        self.warning.update(level);
-        if self.spare(1)
-            && let Some(level) = self.warning.take_change()
-        {
+        self.bus_state = state;
+        if state != self.reported && self.spare(0) {
+            self.reported = state;
             // There's room, just checked.
-            let _ = self.events.push(Event::ErrorWarning(level));
+            let _ = self.events.push(Event::BusStateChanged(state));
         }
     }
 
@@ -186,7 +173,7 @@ impl<F, T, const N: usize, const SLOTS: usize> Shared<F, T, N, SLOTS> {
     /// room besides everything else.
     pub(crate) fn bus_error(&mut self, kind: BusErrorKind) {
         self.counts.bus_error();
-        if self.report_bus_errors && self.spare(3) {
+        if self.report_bus_errors && self.spare(2) {
             // There's room, just checked.
             let _ = self.events.push(Event::BusError(kind));
         }

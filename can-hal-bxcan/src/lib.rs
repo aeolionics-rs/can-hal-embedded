@@ -279,9 +279,8 @@ impl<C: Clock, const N: usize> Can<C, N> {
         self.state.with(|inner| {
             inner.events = Queue::new();
             inner.outstanding = Outstanding::new();
-            inner.bus_state = BusState::ErrorActive;
             inner.recovering = false;
-            inner.forget_warning();
+            inner.forget_bus_state();
             inner.report_bus_errors = config.bus_errors;
         });
         r.ier.write(INTERRUPTS);
@@ -336,9 +335,8 @@ impl<C: Clock, const N: usize> Can<C, N> {
         self.registers().ier.write(INTERRUPTS);
         self.state.with(|inner| {
             inner.report_bus_errors = config.bus_errors;
-            inner.bus_state = BusState::ErrorActive;
             inner.recovering = false;
-            inner.forget_warning();
+            inner.forget_bus_state();
         });
         Ok(())
     }
