@@ -2,17 +2,18 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The error warning ([`Event::ErrorWarning`]) on the NUCLEO-G431KB with FDCAN1 on PA12
+//! The error warning ([`BusState::ErrorWarning`]) on the NUCLEO-G431KB with FDCAN1 on PA12
 //! (TX, CN4 pin 5) and PA11 (RX, CN4 pin 13), joined by a jumper so that
 //! nobody acknowledges:
 //!
 //! 1. Single-shot frames fail on acknowledgement, the transmit error counter
-//!    rising by 8 each: the warning level changes once, to set, as it
-//!    reaches 96, and not again as the channel becomes error passive.
+//!    rising by 8 each: the state changes to the warning level as it reaches
+//!    96, and to error passive at 128.
 //! 2. `reinitialize` in external loopback keeps the counters (RM0440) but
-//!    forgets the level, so it is reported set again.
+//!    forgets the state, so it is reported error passive again.
 //! 3. In loopback frames go through, the counter falling by 1 each: the
-//!    level changes once, to clear, as it falls to 95.
+//!    state changes to the warning level as it falls to 127, and to error
+//!    active at 95.
 //!
 //! Normal mode drives PA12: only with nothing else on CN4's pins 5 and 13.
 //!
@@ -44,8 +45,7 @@ const BITRATE: u32 = 500_000;
 /// How long to wait for a report: a classic frame and its error frame take
 /// well under a millisecond at 500 kbit/s.
 const REPORT_TIMEOUT: Duration = Duration::from_millis(20);
-/// How long to wait for a change of the warning level that should already
-/// have come.
+/// How long to wait for a change of state that should already have come.
 const CHANGE_TIMEOUT: Duration = Duration::from_millis(2);
 
 /// Embassy's time, for the driver's timestamps and timeouts.
@@ -134,59 +134,60 @@ async fn main(_spawner: Spawner) {
 
     let mut failures = 0u32;
 
-    // 1. Up: set once, at 96; not again on going error passive.
+    // 1. Up: the warning level at 96, error passive at 128.
     can.start().unwrap();
     Timer::after_millis(10).await;
-    let (mut changes, mut set_at, mut passive) = (0u32, None, false);
+    let (mut changes, mut warning_at, mut passive_at) = (0u32, None, None);
     for n in 0..20u8 {
         let seen = send(&mut can, 0x100, n).await;
-        passive |= seen.passive;
         let transmit = counters(&can).transmit;
-        if let Some(now) = seen.warning {
-            info!("1. warning {} at {} ({} change(s))", now, transmit, seen.warnings);
-            changes += seen.warnings;
-            if now {
-                set_at.get_or_insert(transmit);
+        if let Some(state) = seen.state {
+            info!("1. {} at {} ({} change(s))", Debug2Format(&state), transmit, seen.changes);
+            changes += seen.changes;
+            match state {
+                BusState::ErrorWarning => _ = warning_at.get_or_insert(transmit),
+                BusState::ErrorPassive => _ = passive_at.get_or_insert(transmit),
+                _ => {}
             }
         }
         if transmit >= 128 {
             break;
         }
     }
-    let transmit = counters(&can).transmit;
-    info!("1. up: {} change(s), set at {}, passive {}, counter {}", changes, set_at, passive, transmit);
-    failures += check(passive && transmit >= 128, "1. error passive, the counter at 128");
-    failures += check(changes == 1 && set_at == Some(96), "1. one change, to set, at 96");
+    info!("1. up: {} change(s), warning at {}, passive at {}", changes, warning_at, passive_at);
+    failures += check(changes == 2 && warning_at == Some(96) && passive_at == Some(128), "1. two changes: the warning level at 96, error passive at 128");
 
-    // 2. reinitialize in loopback: the counters stay, the level is forgotten.
+    // 2. reinitialize in loopback: the counters stay, the state is forgotten.
     can.reinitialize(config(Mode::Loopback)).unwrap();
     can.start().unwrap();
     Timer::after_millis(10).await;
     let again = drain(&mut can).await;
-    info!("2. after reinitialize: {}, {}", again.warning, Debug2Format(&counters(&can)));
-    failures += check(again.warnings == 1 && again.warning == Some(true), "2. set again after reinitialize, the counters kept");
+    info!("2. after reinitialize: {} change(s), {}, {}", again.changes, Debug2Format(&again.state), Debug2Format(&counters(&can)));
+    failures += check(again.changes == 1 && again.state == Some(BusState::ErrorPassive), "2. error passive again after reinitialize, the counters kept");
 
-    // 3. Down: cleared once, at 95.
-    let (mut changes, mut cleared_at) = (0u32, None);
+    // 3. Down: the warning level at 127, error active at 95.
+    let (mut changes, mut warning_at, mut active_at) = (0u32, None, None);
     for n in 0..40u8 {
         let seen = send(&mut can, 0x200, n).await;
         let transmit = counters(&can).transmit;
         if !matches!(seen.outcome, Some(Outcome::Sent(_))) {
             warn!("3. frame {} not sent: {}", n, Debug2Format(&seen.outcome));
         }
-        if let Some(now) = seen.warning {
-            info!("3. warning {} at {} ({} change(s))", now, transmit, seen.warnings);
-            changes += seen.warnings;
-            if !now {
-                cleared_at.get_or_insert(transmit);
+        if let Some(state) = seen.state {
+            info!("3. {} at {} ({} change(s))", Debug2Format(&state), transmit, seen.changes);
+            changes += seen.changes;
+            match state {
+                BusState::ErrorWarning => _ = warning_at.get_or_insert(transmit),
+                BusState::ErrorActive => _ = active_at.get_or_insert(transmit),
+                _ => {}
             }
         }
         if transmit < 90 {
             break;
         }
     }
-    info!("3. down: {} change(s), cleared at {}, counter {}", changes, cleared_at, counters(&can).transmit);
-    failures += check(changes == 1 && cleared_at == Some(95), "3. one change, to clear, at 95");
+    info!("3. down: {} change(s), warning at {}, active at {}, counter {}", changes, warning_at, active_at, counters(&can).transmit);
+    failures += check(changes == 2 && warning_at == Some(127) && active_at == Some(95), "3. two changes: the warning level at 127, error active at 95");
 
     if failures == 0 {
         info!("warning: all passed");
@@ -221,28 +222,22 @@ fn check(ok: bool, what: &str) -> u32 {
 #[derive(Default)]
 struct Seen {
     outcome: Option<Outcome<embassy_time::Instant>>,
-    /// Whether the channel became error passive.
-    passive: bool,
-    /// The warning levels reported: how many, and the last.
-    warnings: u32,
-    warning: Option<bool>,
+    /// The changes of bus state reported: how many, and the last.
+    changes: u32,
+    state: Option<BusState>,
 }
 
 impl Seen {
     fn note(&mut self, event: &Event<Frame, embassy_time::Instant>) {
-        match event {
-            Event::BusStateChanged(state) => self.passive |= *state == BusState::ErrorPassive,
-            Event::ErrorWarning(level) => {
-                self.warnings += 1;
-                self.warning = Some(*level);
-            }
-            _ => {}
+        if let Event::BusStateChanged(state) = event {
+            self.changes += 1;
+            self.state = Some(*state);
         }
     }
 }
 
 /// Sends a frame and waits for its report, then for anything just after it
-/// (a change of warning comes after the report it follows).
+/// (a change of state comes after the report it follows).
 async fn send(can: &mut Channel, id: u16, byte: u8) -> Seen {
     let Ok(tx) = can.try_transmit(&frame(id, byte)) else { return Seen::default() };
     let mut seen = Seen::default();
@@ -257,9 +252,8 @@ async fn send(can: &mut Channel, id: u16, byte: u8) -> Seen {
         }
     }
     let after = drain(can).await;
-    seen.passive |= after.passive;
-    seen.warnings += after.warnings;
-    seen.warning = after.warning.or(seen.warning);
+    seen.changes += after.changes;
+    seen.state = after.state.or(seen.state);
     seen
 }
 

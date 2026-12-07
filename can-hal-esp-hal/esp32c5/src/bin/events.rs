@@ -3,15 +3,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Checks the ESP32-C5 CAN FD controller's error events with no bus: why a frame was given
-//! up, the error warning ([`Event::ErrorWarning`]) and bus errors
+//! up, the error warning ([`BusState::ErrorWarning`]) and bus errors
 //! ([`Event::BusError`]), reported only when asked for and counted either way.
 //!
 //! 1. Bus errors not reported. TX on GPIO4 and RX on GPIO5, not joined,
 //!    open drain with their pull-ups: the controller reads every bit it sends as recessive, so
-//!    each attempt is a bit error, and it goes bus-off. The warning is set on
-//!    the way, the frame is given up as [`Failure::BusOff`], no bus error is
-//!    reported, but they are counted. After `recover`, error active, and the
-//!    warning cleared.
+//!    each attempt is a bit error, and it goes bus-off. The state rises on the
+//!    way, through the warning level and error passive, but errors this close
+//!    together can carry the counter past a step before the interrupt reads
+//!    it, merging the step into the next. The frame is given up as
+//!    [`Failure::BusOff`], no bus error is reported, but they are counted.
+//!    After `recover`, error active.
 //! 2. The same with bus errors reported: a bit error, then form errors (the
 //!    core's, in its error flags), as many reported as counted.
 //! 3. TX and RX on GPIO4 alone (the self-test pin), in normal mode: the controller hears its own
@@ -57,14 +59,10 @@ struct Seen {
     /// Bus errors by kind: bit, bit recessive, bit dominant, stuff, form,
     /// acknowledgement, CRC, other.
     kinds: [u32; 8],
-    /// The warning levels reported, in order: how many, the first and the
-    /// last.
-    warnings: u32,
-    first_warning: Option<bool>,
-    last_warning: Option<bool>,
-    passive: bool,
-    bus_off: bool,
-    active_again: bool,
+    /// The changes of bus state reported: how many, and the first few, in
+    /// order.
+    changes: usize,
+    states: [Option<BusState>; 4],
     outcome: Option<Outcome<esp_hal::time::Instant>>,
 }
 
@@ -88,17 +86,36 @@ impl Seen {
                     self.of_kind += 1;
                 }
             }
-            Event::ErrorWarning(level) => {
-                self.warnings += 1;
-                self.first_warning.get_or_insert(level);
-                self.last_warning = Some(level);
+            Event::BusStateChanged(state) => {
+                if let Some(slot) = self.states.get_mut(self.changes) {
+                    *slot = Some(state);
+                }
+                self.changes += 1;
             }
-            Event::BusStateChanged(BusState::ErrorPassive) => self.passive = true,
-            Event::BusStateChanged(BusState::BusOff) => self.bus_off = true,
-            Event::BusStateChanged(BusState::ErrorActive) => self.active_again = true,
             Event::Transmitted { id: done, outcome } if done == id => self.outcome = Some(outcome),
             _ => {}
         }
+    }
+
+    /// Whether the changes reported rose to bus-off, each more severe than the
+    /// one before (a step may be merged into the next), and then, the last, to
+    /// error active.
+    fn up_and_back(&self) -> bool {
+        let rank = |state: &Option<BusState>| match state {
+            Some(BusState::ErrorActive) => 0,
+            Some(BusState::ErrorWarning) => 1,
+            Some(BusState::ErrorPassive) => 2,
+            Some(BusState::BusOff) => 3,
+            _ => 4,
+        };
+        let Some(off) = self.states.iter().position(|state| *state == Some(BusState::BusOff)) else { return false };
+        let up = &self.states[..=off];
+        up.windows(2).all(|pair| rank(&pair[0]) < rank(&pair[1])) && rank(&up[0]) >= 1 && self.changes == off + 2 && self.states.get(off + 1) == Some(&Some(BusState::ErrorActive))
+    }
+
+    /// Whether a change of bus state to `state` was reported.
+    fn reached(&self, state: BusState) -> bool {
+        self.states.contains(&Some(state))
     }
 
     /// Takes in the events for `wait`, or until `done` says so.
@@ -147,19 +164,13 @@ fn to_bus_off(passed: &mut u32, total: &mut u32, phase: u8, bus_errors: bool) {
     let frame = Frame::Can(CanFrame::new(CanId::new_standard(0x7E2).expect("a standard id"), &[0xA5; 4]).expect("4 bytes"));
     let id = can.try_transmit(&frame).expect("room for a frame");
     let mut seen = Seen::default();
-    seen.take(&mut can, id, BusErrorKind::Bit, Duration::from_secs(1), |seen| seen.bus_off && seen.outcome.is_some());
+    seen.take(&mut can, id, BusErrorKind::Bit, Duration::from_secs(1), |seen| seen.reached(BusState::BusOff) && seen.outcome.is_some());
     let counted = can.statistics().expect("statistics").bus_errors.unwrap_or(0);
     can.recover().expect("recover");
-    seen.take(&mut can, id, BusErrorKind::Bit, Duration::from_secs(1), |seen| seen.active_again && seen.last_warning == Some(false));
+    seen.take(&mut can, id, BusErrorKind::Bit, Duration::from_secs(1), |seen| seen.reached(BusState::ErrorActive));
     println!("{phase}. {seen:?}; {counted} bus errors counted");
-    check(passed, total, "   the warning set going up, error passive, bus-off", seen.first_warning == Some(true) && seen.passive && seen.bus_off);
+    check(passed, total, "   up to bus-off, more severe each change, then error active, the last", seen.up_and_back());
     check(passed, total, "   the frame given up as bus-off", seen.outcome == Some(Outcome::Failed(Failure::BusOff)));
-    check(
-        passed,
-        total,
-        "   recovered: error active, the warning cleared, twice changed in all",
-        seen.active_again && seen.last_warning == Some(false) && seen.warnings == 2,
-    );
     if bus_errors {
         // The core takes the errors after the first as form errors (seen on
         // the bench): most likely those in its own error flags, which it reads
@@ -190,7 +201,12 @@ fn unacknowledged(passed: &mut u32, total: &mut u32) {
     let counted = can.statistics().expect("statistics").bus_errors.unwrap_or(0);
     println!("3. {seen:?}; {counted} bus errors counted");
     check(passed, total, "   acknowledgement errors, all of them", seen.bus_errors > 0 && seen.of_kind == seen.bus_errors);
-    check(passed, total, "   the warning set and error passive, not bus-off", seen.first_warning == Some(true) && seen.passive && !seen.bus_off);
+    check(
+        passed,
+        total,
+        "   the warning level then error passive, not bus-off",
+        seen.states[..2] == [Some(BusState::ErrorWarning), Some(BusState::ErrorPassive)] && !seen.reached(BusState::BusOff),
+    );
     check(passed, total, "   the frame aborted", matches!(seen.outcome, Some(Outcome::Aborted(_))));
     let _ = can.release();
 }

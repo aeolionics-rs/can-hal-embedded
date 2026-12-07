@@ -237,8 +237,7 @@ impl<T: Clone, const N: usize, F: ChannelFrame> Inner<T, N, F> {
                 Err(_) => break,
             }
         }
-        shared.set_bus_state(bus_state(can.error_state()));
-        shared.set_warning(can.error_warning());
+        shared.set_bus_state(bus_state(can.error_state(), can.error_warning()));
     }
 }
 
@@ -297,9 +296,11 @@ fn priority(rank: usize) -> u8 {
     MAX_TX_PRIORITY.saturating_sub(u8::try_from(rank).unwrap_or(u8::MAX))
 }
 
-/// The bus state an error state stands for.
-const fn bus_state(state: ErrorState) -> BusState {
+/// The bus state an error state stands for, with an error counter at the
+/// warning level or not.
+const fn bus_state(state: ErrorState, warning: bool) -> BusState {
     match state {
+        ErrorState::Active if warning => BusState::ErrorWarning,
         ErrorState::Active => BusState::ErrorActive,
         ErrorState::Passive => BusState::ErrorPassive,
         ErrorState::BusOff => BusState::BusOff,
@@ -592,7 +593,7 @@ impl<C: Clock, const N: usize, F: ChannelFrame> BusStatus for Can<C, N, F> {
     type Error = Error;
 
     fn bus_state(&self) -> Result<BusState, Error> {
-        Ok(self.state.with(|inner| inner.can.as_ref().map_or(BusState::ErrorActive, |can| bus_state(can.error_state()))))
+        Ok(self.state.with(|inner| inner.can.as_ref().map_or(BusState::ErrorActive, |can| bus_state(can.error_state(), can.error_warning()))))
     }
 
     fn error_counters(&self) -> Result<ErrorCounters, Error> {
