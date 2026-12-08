@@ -15,9 +15,10 @@ of our own. Young: see Known gaps below.
 Each channel confirms its transmissions: it implements our fork's
 `ConfirmedTransmit` and `ReceiveEvents`, reporting each frame handed over once
 its transmission ends, in the order handed over, among the frames received
-and the changes of bus state. It also implements `BusStatus`, `Recover` and
-`Statistics`, and on the C5 `Filterable`. The ordering, the event queue and the
-counts come from [can-common](https://github.com/aeolionics-rs/can-common).
+and the changes of bus state. It also implements `BusStatus` and `Statistics`,
+and on the C5 `Filterable`. Recovery from bus-off is the channel's
+`auto_recover` option or its own `recover`. The ordering, the event queue and
+the counts come from [can-common](https://github.com/aeolionics-rs/can-common).
 
 ## Layout
 
