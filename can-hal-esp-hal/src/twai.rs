@@ -155,6 +155,10 @@ pub struct Options {
     /// faulty bus there can be thousands a second. They are counted
     /// ([`Statistics`]) either way.
     pub bus_errors: bool,
+    /// Recover from bus-off by itself: on going bus-off, the channel starts
+    /// the controller's recovery at once, from the interrupt handler. Off by
+    /// default: the controller stays bus-off until [`Can::recover`].
+    pub auto_recover: bool,
 }
 
 impl Options {
@@ -169,6 +173,13 @@ impl Options {
     #[must_use]
     pub const fn with_bus_errors(mut self, bus_errors: bool) -> Self {
         self.bus_errors = bus_errors;
+        self
+    }
+
+    /// The same, recovering from bus-off by itself or not.
+    #[must_use]
+    pub const fn with_auto_recover(mut self, auto_recover: bool) -> Self {
+        self.auto_recover = auto_recover;
         self
     }
 }
@@ -209,7 +220,11 @@ impl<C: Clock, const N: usize> State<C, N> {
                 twai: None,
                 controller: Controller::Twai0,
                 shared: Shared::new(),
-                options: Options { self_reception: false, bus_errors: false },
+                options: Options {
+                    self_reception: false,
+                    bus_errors: false,
+                    auto_recover: false,
+                },
                 #[cfg(feature = "esp32")]
                 sending: None,
                 waker: None,
@@ -357,6 +372,9 @@ impl<T: Clone, const N: usize> Inner<T, N> {
             let _ = shared.outstanding.give_up(SLOT, Cause::BusOff);
         }
         shared.report();
+        if self.options.auto_recover {
+            start_recovery(twai, self.controller);
+        }
         shared.set_bus_state(state);
     }
 }
@@ -469,6 +487,22 @@ impl<C: Clock, const N: usize> Can<C, N> {
             inner.shared = Shared::new();
             inner.twai.take().expect("the channel holds the driver")
         })
+    }
+
+    /// Starts the bus-off controller's recovery, and returns without waiting
+    /// for it to finish: it rejoins the bus after 128 runs of 11 recessive
+    /// bits, reported as a change of bus state.
+    ///
+    /// Going bus-off parks the controller in reset mode, and leaving that
+    /// starts the recovery; if it isn't bus-off, or has left reset mode (its
+    /// recovery is under way, as it is at once with
+    /// [`Options::auto_recover`]), this does nothing. (On an ESP32, a second
+    /// call of esp-hal's `initiate_recovery` during a recovery was measured
+    /// not to restart it either; this keeps the contract without relying on
+    /// that.)
+    pub fn recover(&mut self) {
+        let controller = self.controller;
+        self.with(|twai, _, _| start_recovery(twai, controller));
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Driver, &mut Shared<CanFrame, C::Instant, N, SLOTS>, Options) -> R) -> R {
@@ -633,31 +667,28 @@ impl<C: Clock, const N: usize> BusStatus for Can<C, N> {
 impl<C: Clock, const N: usize> Recover for Can<C, N> {
     type Error = Error;
 
-    /// Starts the bus-off controller's recovery, after 128 runs of 11
-    /// recessive bits. Going bus-off parks the controller in reset mode, and
-    /// leaving that starts the recovery; if it isn't bus-off, or has left
-    /// reset mode (its recovery is under way), this does nothing. (On an
-    /// ESP32, a second call of esp-hal's `initiate_recovery` during a recovery
-    /// was measured not to restart it either; this keeps the contract without
-    /// relying on that.)
+    /// As [`Can::recover`].
     fn recover(&mut self) -> Result<(), Error> {
-        let controller = self.controller;
-        self.with(|twai, _, _| {
-            if starts_recovery(twai.is_bus_off(), regs!(controller).mode().read().bits()) {
-                // The ESP32: receive errors after going bus-off can leave the
-                // receive error counter non-zero, and recovery stalled.
-                #[cfg(feature = "esp32")]
-                if twai.receive_error_count() != 0 {
-                    esp32::clear_receive_errors();
-                }
-                twai.initiate_recovery();
-            }
-        });
+        Can::recover(self);
         Ok(())
     }
 }
 
-/// Whether [`Recover::recover`] is to start recovery, by whether the
+/// Starts the bus-off controller's recovery, if it is still in the reset mode
+/// going bus-off put it in.
+fn start_recovery(twai: &mut Driver, controller: Controller) {
+    if starts_recovery(twai.is_bus_off(), regs!(controller).mode().read().bits()) {
+        // The ESP32: receive errors after going bus-off can leave the receive
+        // error counter non-zero, and recovery stalled.
+        #[cfg(feature = "esp32")]
+        if twai.receive_error_count() != 0 {
+            esp32::clear_receive_errors();
+        }
+        twai.initiate_recovery();
+    }
+}
+
+/// Whether [`Can::recover`] is to start recovery, by whether the
 /// controller is bus-off and its mode register: still in the reset mode going
 /// bus-off put it in.
 const fn starts_recovery(bus_off: bool, mode: u32) -> bool {
@@ -714,8 +745,8 @@ mod esp32 {
     /// 255, in the reset mode going bus-off puts it in, takes it bus-off
     /// again, which clears the receive error counter. ESP-IDF does this on
     /// going bus-off, in its interrupt handler; the counter was seen to rise
-    /// again after that, so [`Recover::recover`](can_hal::Recover::recover)
-    /// does it, just before the recovery starts. The interrupt going bus-off
+    /// again after that, so [`Can::recover`](super::Can::recover) does it,
+    /// just before the recovery starts. The interrupt going bus-off
     /// again raises is left to the handler, which finds the state unchanged.
     pub(super) fn clear_receive_errors() {
         let r = TWAI0::regs();

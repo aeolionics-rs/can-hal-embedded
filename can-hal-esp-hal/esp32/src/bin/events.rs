@@ -26,7 +26,7 @@
 #![no_std]
 #![no_main]
 
-use can_hal::{BusErrorKind, BusState, CanFrame, CanId, ConfirmedTransmit, Event, Failure, Outcome, ReceiveEvents, Recover, Statistics, TransmitId};
+use can_hal::{BusErrorKind, BusState, CanFrame, CanId, ConfirmedTransmit, Event, Failure, Outcome, ReceiveEvents, Statistics, TransmitId};
 use can_hal_esp_hal::twai::{Can, Controller, Options, State};
 use can_hal_esp_hal_esp32::{EspClock, self_test_pin};
 use esp_backtrace as _;
@@ -156,7 +156,7 @@ fn to_bus_off(passed: &mut u32, total: &mut u32, phase: u8, bus_errors: bool) {
     let mut seen = Seen::default();
     seen.take(&mut can, id, BusErrorKind::Bit, Duration::from_secs(1), |seen| seen.reached(BusState::BusOff) && seen.outcome.is_some());
     let counted = can.statistics().expect("statistics").bus_errors.unwrap_or(0);
-    can.recover().expect("recover");
+    can.recover();
     seen.take(&mut can, id, BusErrorKind::Bit, Duration::from_secs(1), |seen| seen.reached(BusState::ErrorActive));
     println!("{phase}. {seen:?}; {counted} bus errors counted");
     check(passed, total, "   up to bus-off, more severe each change, then error active, the last", seen.up_and_back());

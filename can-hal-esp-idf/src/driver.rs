@@ -143,6 +143,12 @@ pub struct Config {
     /// channel as can-hal's `Event::BusError`). Off by default: on a faulty bus there can be
     /// thousands a second. They are counted either way.
     pub bus_errors: bool,
+    /// Whether the controller recovers from bus-off by itself. ESP-IDF's `twai_node_recover`
+    /// can't be called from the interrupt (it isn't in IRAM), so the recovery starts when the
+    /// change to bus-off is read: by [`Twai::state_change`], which the confirmed channel calls as
+    /// it reads its events. Off by default: the controller stays bus-off until
+    /// [`Twai::recover`].
+    pub auto_recover: bool,
     filters: Filters,
 }
 
@@ -156,6 +162,7 @@ impl Config {
             mode: Mode::Normal,
             rx_queue_len: 64,
             bus_errors: false,
+            auto_recover: false,
             filters: [None; FILTERS],
         }
     }
@@ -189,6 +196,13 @@ impl Config {
     #[must_use]
     pub const fn with_bus_errors(mut self, bus_errors: bool) -> Self {
         self.bus_errors = bus_errors;
+        self
+    }
+
+    /// The same, recovering from bus-off by itself or not.
+    #[must_use]
+    pub const fn with_auto_recover(mut self, auto_recover: bool) -> Self {
+        self.auto_recover = auto_recover;
         self
     }
 }
@@ -382,6 +396,9 @@ struct Shared {
     other_err: AtomicU32,
     /// Whether bus errors are put in the queue too ([`Config::bus_errors`]), as of the last start.
     report_bus_errors: AtomicBool,
+    /// Whether reading a change to bus-off starts recovery ([`Config::auto_recover`]), as of the
+    /// last start.
+    auto_recover: AtomicBool,
     overruns: AtomicU32,
     fifo_depths: [AtomicU32; 5],
     state: AtomicU32,
@@ -477,6 +494,7 @@ impl Twai {
             ack_err: AtomicU32::new(0),
             other_err: AtomicU32::new(0),
             report_bus_errors: AtomicBool::new(config.bus_errors),
+            auto_recover: AtomicBool::new(config.auto_recover),
             overruns: AtomicU32::new(0),
             fifo_depths: Default::default(),
             state: AtomicU32::new(twai_error_state_t_TWAI_ERROR_ACTIVE),
@@ -534,6 +552,7 @@ impl Twai {
         #[cfg(esp_idf_soc_twai_fd_supported)]
         let first = node.ran.is_none();
         self.shared.report_bus_errors.store(config.bus_errors, Ordering::Relaxed);
+        self.shared.auto_recover.store(config.auto_recover, Ordering::Relaxed);
         let handle = start_node(self.tx_gpio, self.rx_gpio, &config, &self.shared)?;
         (node.handle, node.ran) = (Some(handle), Some(config));
         self.shared.state.store(twai_error_state_t_TWAI_ERROR_ACTIVE, Ordering::Relaxed);
@@ -894,8 +913,15 @@ impl Twai {
 
     /// The error state, if it changed since the last call.
     #[must_use]
+    ///
+    /// With [`Config::auto_recover`], a change to bus-off starts the recovery here. An error
+    /// starting it isn't returned: [`recover`](Self::recover) can try again.
     pub fn state_change(&self) -> Option<State> {
-        self.shared.state_changed.swap(false, Ordering::Relaxed).then(|| self.shared.state.load(Ordering::Relaxed).into())
+        let state = self.shared.state_changed.swap(false, Ordering::Relaxed).then(|| State::from(self.shared.state.load(Ordering::Relaxed)))?;
+        if state == State::BusOff && self.shared.auto_recover.load(Ordering::Relaxed) {
+            let _ = self.recover();
+        }
+        Some(state)
     }
 
     /// Starts recovery from bus-off: the controller rejoins the bus after seeing 129 × 11

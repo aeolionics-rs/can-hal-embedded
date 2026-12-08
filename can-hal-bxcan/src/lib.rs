@@ -54,8 +54,8 @@ pub use timing::BitTiming;
 use can_common::queue::Queue;
 use order::{MAILBOXES, Outstanding};
 use registers::{
-    BTR_LBKM, BTR_SILM, FMR_FINIT, IER_BOFIE, IER_EPVIE, IER_ERRIE, IER_EWGIE, IER_FMPIE0, IER_FMPIE1, IER_FOVIE0, IER_FOVIE1, IER_LECIE, IER_TMEIE, IR_TXRQ, MCR_INRQ, MCR_NART, MCR_SLEEP, MCR_TTCM, MCR_TXFP, MSR_INAK, MSR_SLAK, RFR_FMP, RFR_FOVR,
-    RFR_RFOM, Reg, RegisterBlock, Regs, tsr_abrq, tsr_rqcp, tsr_tme,
+    BTR_LBKM, BTR_SILM, FMR_FINIT, IER_BOFIE, IER_EPVIE, IER_ERRIE, IER_EWGIE, IER_FMPIE0, IER_FMPIE1, IER_FOVIE0, IER_FOVIE1, IER_LECIE, IER_TMEIE, IR_TXRQ, MCR_ABOM, MCR_INRQ, MCR_NART, MCR_SLEEP, MCR_TTCM, MCR_TXFP, MSR_INAK, MSR_SLAK, RFR_FMP,
+    RFR_FOVR, RFR_RFOM, Reg, RegisterBlock, Regs, tsr_abrq, tsr_rqcp, tsr_tme,
 };
 pub use registers::{FILTER_BANKS, MAX_FILTER_BANKS};
 use registers::{FR_EXID_SHIFT, FR_IDE, FR_STID_SHIFT};
@@ -117,6 +117,11 @@ pub struct Config {
     /// [`MAX_FILTER_BANKS`], as many as the part has; with none,
     /// [`FILTER_BANKS`].
     pub filter_banks: Option<usize>,
+    /// Whether the controller recovers from bus-off by itself, once it has
+    /// seen 128 runs of 11 recessive bits (bxCAN's automatic bus-off
+    /// management, MCR.ABOM). Off by default: the controller stays bus-off
+    /// until [`Can::recover`].
+    pub auto_recover: bool,
 }
 
 impl Config {
@@ -129,6 +134,7 @@ impl Config {
             retransmit: true,
             bus_errors: false,
             filter_banks: None,
+            auto_recover: false,
         }
     }
 
@@ -157,6 +163,13 @@ impl Config {
     #[must_use]
     pub const fn with_bus_errors(mut self, bus_errors: bool) -> Self {
         self.bus_errors = bus_errors;
+        self
+    }
+
+    /// The same, recovering from bus-off by itself or not.
+    #[must_use]
+    pub const fn with_auto_recover(mut self, auto_recover: bool) -> Self {
+        self.auto_recover = auto_recover;
         self
     }
 }
@@ -380,6 +393,39 @@ impl<C: Clock, const N: usize> Can<C, N> {
     pub fn is_synchronized(&self) -> bool {
         self.registers().msr.read() & MSR_INAK == 0
     }
+
+    /// Starts the controller's recovery from bus-off, and returns without
+    /// waiting for it to finish: it rejoins the bus once it has seen 128 runs
+    /// of 11 recessive bits, reported as a change of bus state.
+    ///
+    /// bxCAN recovers when software enters and leaves initialisation mode.
+    /// If it isn't bus-off, or its recovery has started, this does nothing:
+    /// entering initialisation again would take a controller on the bus off
+    /// it, and could restart a recovery. With [`Config::auto_recover`] the
+    /// controller recovers by itself, and this does nothing either.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InitTimeout`] if the controller doesn't enter initialisation
+    /// mode.
+    pub fn recover(&mut self) -> Result<(), Error> {
+        let r = self.registers();
+        if r.mcr.read() & MCR_ABOM != 0 {
+            return Ok(());
+        }
+        let start = self.state.with(|inner| {
+            inner.update_bus_state(r);
+            starts_recovery(inner.bus_state, inner.recovering)
+        });
+        if !start {
+            return Ok(());
+        }
+        r.mcr.modify(|mcr| mcr | MCR_INRQ);
+        wait_for(r, MSR_INAK, MSR_INAK)?;
+        r.mcr.modify(|mcr| mcr & !MCR_INRQ);
+        self.state.with(|inner| inner.recovering = true);
+        Ok(())
+    }
 }
 
 /// The interrupts the channel uses: transmissions finished, frames received,
@@ -479,7 +525,8 @@ fn configure(r: &RegisterBlock, config: Config) {
     // stamp frames with the bit-time counter, to put them in bus order.
     let keep = r.mcr.read() & (1 << 16);
     let nart = if config.retransmit { 0 } else { MCR_NART };
-    r.mcr.write(keep | MCR_INRQ | MCR_TXFP | MCR_TTCM | nart);
+    let abom = if config.auto_recover { MCR_ABOM } else { 0 };
+    r.mcr.write(keep | MCR_INRQ | MCR_TXFP | MCR_TTCM | nart | abom);
 
     let mode = match config.mode {
         Mode::Normal => 0,
@@ -710,8 +757,8 @@ impl<C: Clock, const N: usize> BusStatus for Status<C, N> {
     }
 }
 
-/// Whether [`Recover::recover`] is to start recovery: the controller is
-/// bus-off, and its recovery hasn't started.
+/// Whether [`Can::recover`] is to start recovery: the controller is bus-off,
+/// and its recovery hasn't started.
 const fn starts_recovery(state: BusState, recovering: bool) -> bool {
     matches!(state, BusState::BusOff) && !recovering
 }
@@ -719,25 +766,9 @@ const fn starts_recovery(state: BusState, recovering: bool) -> bool {
 impl<C: Clock, const N: usize> Recover for Can<C, N> {
     type Error = Error;
 
-    /// bxCAN recovers when software enters and leaves initialisation mode
-    /// (with automatic bus-off management off, as here). If it isn't bus-off,
-    /// or its recovery has started, this does nothing: entering
-    /// initialisation again would take a controller on the bus off it, and
-    /// could restart a recovery.
+    /// As [`Can::recover`].
     fn recover(&mut self) -> Result<(), Error> {
-        let r = self.registers();
-        let start = self.state.with(|inner| {
-            inner.update_bus_state(r);
-            starts_recovery(inner.bus_state, inner.recovering)
-        });
-        if !start {
-            return Ok(());
-        }
-        r.mcr.modify(|mcr| mcr | MCR_INRQ);
-        wait_for(r, MSR_INAK, MSR_INAK)?;
-        r.mcr.modify(|mcr| mcr & !MCR_INRQ);
-        self.state.with(|inner| inner.recovering = true);
-        Ok(())
+        Can::recover(self)
     }
 }
 
