@@ -54,7 +54,7 @@ use core::task::{Poll, Waker};
 use core::time::Duration;
 
 use can_common::ordering::Cause;
-use can_hal::{Abort, AbortError, AsyncReceiveEvents, BusErrorKind, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
+use can_hal::{Abort, AbortError, AsyncReceiveEvents, BusErrorKind, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, ReceiveEvents, Statistics, TransmitId, TryTransmitError};
 use critical_section::Mutex;
 use esp_hal::Blocking;
 use esp_hal::interrupt::InterruptHandler;
@@ -661,16 +661,6 @@ impl<C: Clock, const N: usize> BusStatus for Can<C, N> {
             transmit: twai.transmit_error_count(),
             receive: twai.receive_error_count(),
         }))
-    }
-}
-
-impl<C: Clock, const N: usize> Recover for Can<C, N> {
-    type Error = Error;
-
-    /// As [`Can::recover`].
-    fn recover(&mut self) -> Result<(), Error> {
-        Can::recover(self);
-        Ok(())
     }
 }
 

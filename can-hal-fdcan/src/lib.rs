@@ -14,8 +14,8 @@
 //! `CanFrame`s. It reports each frame [`Sent`](can_hal::Outcome::Sent) from
 //! the controller's Tx event FIFO, interleaving those reports with the frames
 //! received in the order they started on the bus, and [`AsyncReceiveEvents`]
-//! to wait for them. It also implements
-//! [`BusStatus`], [`Recover`] and [`Statistics`].
+//! to wait for them. It also implements [`BusStatus`] and [`Statistics`].
+//! Recovery from bus-off is [`Config::auto_recover`] or [`Can::recover`].
 //!
 //! A channel of `CanFrame`s given a data phase ([`Config::with_data`]) reads
 //! a bus that also carries FD frames: it receives them, as the protocol asks,
@@ -55,7 +55,7 @@ use core::future::poll_fn;
 use core::task::Poll;
 use core::time::Duration;
 
-use can_hal::{AbortError, AsyncReceiveEvents, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, Frame, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
+use can_hal::{AbortError, AsyncReceiveEvents, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, Frame, ReceiveEvents, Statistics, TransmitId, TryTransmitError};
 
 pub use state::State;
 pub use timing::BitTiming;
@@ -880,15 +880,6 @@ impl<C: Clock, const N: usize, F: ChannelFrame> BusStatus for Status<C, N, F> {
 /// initialisation going bus-off put it in.
 pub(crate) const fn starts_recovery(psr: u32, cccr: u32) -> bool {
     psr & PSR_BO != 0 && cccr & CCCR_INIT != 0
-}
-
-impl<C: Clock, const N: usize, F: ChannelFrame> Recover for Can<C, N, F> {
-    type Error = Error;
-
-    /// As [`Can::recover`].
-    fn recover(&mut self) -> Result<(), Error> {
-        Can::recover(self)
-    }
 }
 
 impl<C: Clock, const N: usize, F: ChannelFrame> Statistics for Can<C, N, F> {

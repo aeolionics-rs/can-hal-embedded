@@ -20,9 +20,10 @@
 //! [`ReceiveEvents`](can_hal::ReceiveEvents) (from our fork's `aeolionics`
 //! branch), reporting each frame handed over once its transmission ends, in
 //! the order handed over, among the frames received and the changes of bus
-//! state. It also implements [`BusStatus`](can_hal::BusStatus),
-//! [`Recover`](can_hal::Recover) and [`Statistics`](can_hal::Statistics), and
-//! the C5's [`Filterable`](can_hal::Filterable).
+//! state. It also implements [`BusStatus`](can_hal::BusStatus) and
+//! [`Statistics`](can_hal::Statistics), and the C5's
+//! [`Filterable`](can_hal::Filterable). Recovery from bus-off is each
+//! channel's `auto_recover` option or its own `recover`.
 //!
 //! The channel and the controller's interrupt handler share a `State`,
 //! declared as a `static`; the application's handler calls its
