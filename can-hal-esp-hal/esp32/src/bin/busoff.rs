@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Checks `Recover::recover` on the ESP32's TWAI, with no bus: TX on G26 and
+//! Checks `Can::recover` on the ESP32's TWAI, with no bus: TX on G26 and
 //! RX on G27, two pins not joined, RX pulled up. The controller reads every
 //! bit it sends as recessive, so a frame's first dominant bit is a bit error,
 //! and repeated it drives the controller bus-off; RX's steady recessive is
@@ -21,7 +21,7 @@
 
 use core::time::Duration;
 
-use can_hal::{BusState, BusStatus, CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents, Recover};
+use can_hal::{BusState, BusStatus, CanFrame, CanId, ConfirmedTransmit, Event, Outcome, ReceiveEvents};
 use can_hal_esp_hal::twai::{Can, Controller, Options, State};
 use can_hal_esp_hal_esp32::{EspClock, self_test_pin};
 use esp_backtrace as _;
@@ -92,13 +92,13 @@ fn main() -> ! {
     let frame = CanFrame::new(CanId::new_standard(0x7E0).expect("a standard id"), &[1, 2, 3, 4]).expect("4 bytes");
     let mut passed = 0;
 
-    can.recover().expect("recover");
+    can.recover();
     let counters = can.error_counters().expect("counters");
     check(&mut passed, "1. error active, recover does nothing", can.bus_state().expect("state") == BusState::ErrorActive && counters.transmit == 0);
 
     check(&mut passed, "2. a frame drives the controller bus-off, and is given up", drive_bus_off(&mut can, &frame));
 
-    can.recover().expect("recover");
+    can.recover();
     let once = until_state(&mut can, BusState::ErrorActive);
     println!("   recovery took {once:?}");
     check(&mut passed, "3. recover starts recovery, which ends error active", once.is_some());
@@ -106,13 +106,13 @@ fn main() -> ! {
     let twice = if let Some(once) = once
         && drive_bus_off(&mut can, &frame)
     {
-        can.recover().expect("recover");
+        can.recover();
         let start = Instant::now();
         let partway = esp_hal::time::Duration::from_micros(once.as_micros() * 7 / 10);
         while start.elapsed() < partway {
             core::hint::spin_loop();
         }
-        can.recover().expect("recover");
+        can.recover();
         until_state(&mut can, BusState::ErrorActive).map(|rest| rest + partway)
     } else {
         None

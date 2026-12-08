@@ -119,6 +119,7 @@ pub(crate) const MCR_INRQ: u32 = 1 << 0;
 pub(crate) const MCR_SLEEP: u32 = 1 << 1;
 pub(crate) const MCR_TXFP: u32 = 1 << 2;
 pub(crate) const MCR_NART: u32 = 1 << 4;
+pub(crate) const MCR_ABOM: u32 = 1 << 6;
 pub(crate) const MCR_TTCM: u32 = 1 << 7;
 
 // MSR: master status.

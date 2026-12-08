@@ -21,7 +21,7 @@
 #![no_std]
 #![no_main]
 
-use can_hal::{BusState, BusStatus, CanFrame, CanId, ConfirmedTransmit, Event, ReceiveEvents, Recover};
+use can_hal::{BusState, BusStatus, CanFrame, CanId, ConfirmedTransmit, Event, ReceiveEvents};
 use can_hal_esp_hal::twai::{Can, Controller, Options, State};
 use can_hal_esp_hal_esp32::{EspClock, self_test_pin};
 use esp_backtrace as _;
@@ -129,7 +129,7 @@ fn main() -> ! {
             if counters.receive != 0 {
                 rec_nonzero += 1;
             }
-            can.recover().expect("recover");
+            can.recover();
             let start = Instant::now();
             let mut back = None;
             while start.elapsed() < Duration::from_secs(1) {

@@ -27,7 +27,7 @@
 //!   frame nobody acknowledges is retransmitted until somebody does, and is reported then.
 //! - **Going bus-off** fails the frames the controller has ([`Failure::BusOff`], or, withdrawn,
 //!   [`Abort::Confirmed`]: they didn't go), after the change of state, and frees their room; the
-//!   frames queued behind them stay, and go after [recovery](Recover). On the ESP32-S3 that is the
+//!   frames queued behind them stay, and go after [recovery](ConfirmedChannel::recover). On the ESP32-S3 that is the
 //!   frame in its buffer, which the driver says nothing of: this crate does
 //!   ([`Received::Cancelled`](crate::Received::Cancelled)).
 //! - **A stop** ([`Twai::stop`], or a restart) abandons the frames the controller has: each is
@@ -185,6 +185,18 @@ impl<F: ChannelFrame> ConfirmedChannel<F> {
     #[must_use]
     pub fn twai(&self) -> &Twai {
         &self.twai
+    }
+
+    /// Starts the controller's recovery from bus-off, and returns without waiting for it to
+    /// finish: it rejoins the bus after 129 × 11 recessive bits, reported as a change of bus
+    /// state. Does nothing if the controller isn't bus-off, or its recovery has started (as it
+    /// has once the change to bus-off is read, with [`Config::auto_recover`](crate::driver::Config)).
+    ///
+    /// # Errors
+    ///
+    /// `ESP_ERR_INVALID_STATE` if the controller is stopped; else the driver's.
+    pub fn recover(&mut self) -> Result<(), EspError> {
+        self.twai.recover()
     }
 
     /// The next event, if there is one now. A marker only makes it look at the error state: a
@@ -428,13 +440,9 @@ impl<F: ChannelFrame + Send> AsyncReceiveEvents<F> for ConfirmedChannel<F> {
 impl<F: ChannelFrame> Recover for ConfirmedChannel<F> {
     type Error = EspError;
 
-    /// Does nothing if the controller isn't bus-off, or its recovery has started.
-    ///
-    /// # Errors
-    ///
-    /// `ESP_ERR_INVALID_STATE` if the controller is stopped; else the driver's.
+    /// As [`ConfirmedChannel::recover`].
     fn recover(&mut self) -> Result<(), EspError> {
-        self.twai.recover()
+        ConfirmedChannel::recover(self)
     }
 }
 

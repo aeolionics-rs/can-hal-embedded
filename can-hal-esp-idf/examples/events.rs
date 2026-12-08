@@ -27,7 +27,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use can_hal::{BusErrorKind, BusState, CanFrame, CanId, ConfirmedTransmit, Event, Failure, Outcome, ReceiveEvents, Recover, Statistics, TransmitId};
+use can_hal::{BusErrorKind, BusState, CanFrame, CanId, ConfirmedTransmit, Event, Failure, Outcome, ReceiveEvents, Statistics, TransmitId};
 use can_hal_esp_idf::{Config, ConfirmedChannel, Twai};
 use esp_idf_svc::hal::gpio::{AnyInputPin, AnyOutputPin};
 

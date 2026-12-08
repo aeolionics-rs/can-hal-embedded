@@ -93,6 +93,10 @@ pub struct Options {
     /// faulty bus there can be thousands a second. They are counted
     /// ([`Statistics`]) either way.
     pub bus_errors: bool,
+    /// Recover from bus-off by itself: on going bus-off, the channel starts
+    /// the controller's recovery at once, from the interrupt handler. Off by
+    /// default: the controller stays bus-off until [`Can::recover`].
+    pub auto_recover: bool,
 }
 
 impl Options {
@@ -100,6 +104,13 @@ impl Options {
     #[must_use]
     pub const fn with_bus_errors(mut self, bus_errors: bool) -> Self {
         self.bus_errors = bus_errors;
+        self
+    }
+
+    /// The same, recovering from bus-off by itself or not.
+    #[must_use]
+    pub const fn with_auto_recover(mut self, auto_recover: bool) -> Self {
+        self.auto_recover = auto_recover;
         self
     }
 }
@@ -159,6 +170,8 @@ struct Inner<T, const N: usize, F> {
     can: Option<Driver>,
     shared: Shared<F, T, N, SLOTS>,
     capacity: usize,
+    /// Whether to start recovery on going bus-off ([`Options::auto_recover`]).
+    auto_recover: bool,
     /// Who waits for an event ([`AsyncReceiveEvents::wait_event`]).
     waker: Option<Waker>,
 }
@@ -177,6 +190,7 @@ impl<C: Clock, const N: usize, F: ChannelFrame> State<C, N, F> {
                 can: None,
                 shared: Shared::new(),
                 capacity: 0,
+                auto_recover: false,
                 waker: None,
             })),
         }
@@ -237,7 +251,20 @@ impl<T: Clone, const N: usize, F: ChannelFrame> Inner<T, N, F> {
                 Err(_) => break,
             }
         }
-        shared.set_bus_state(bus_state(can.error_state(), can.error_warning()));
+        let state = bus_state(can.error_state(), can.error_warning());
+        if self.auto_recover {
+            start_recovery(can, shared, state);
+        }
+        shared.set_bus_state(state);
+    }
+}
+
+/// Asks the controller, bus-off by `state`, to rejoin, unless it was asked to
+/// already and is still rejoining.
+fn start_recovery<F, T, const N: usize>(can: &mut Driver, shared: &mut Shared<F, T, N, SLOTS>, state: BusState) {
+    if state == BusState::BusOff && !shared.recovering {
+        can.request_bus_off_recovery();
+        shared.recovering = true;
     }
 }
 
@@ -371,6 +398,7 @@ impl<C: Clock, const N: usize, F: ChannelFrame> Can<C, N, F> {
             inner.can = Some(can);
             inner.capacity = capacity;
             inner.shared.report_bus_errors = options.bus_errors;
+            inner.auto_recover = options.auto_recover;
             // Frames received before the interrupts were on raise none.
             inner.handle(&now);
         });
@@ -391,6 +419,18 @@ impl<C: Clock, const N: usize, F: ChannelFrame> Can<C, N, F> {
             inner.shared = Shared::new();
             can
         })
+    }
+
+    /// Asks the bus-off controller to rejoin, and returns without waiting for
+    /// it to: it rejoins after 128 runs of 11 recessive bits, reported as a
+    /// change of bus state. Does nothing if it isn't bus-off, or if it was
+    /// asked to already and is still rejoining (as it is at once with
+    /// [`Options::auto_recover`]).
+    pub fn recover(&mut self) {
+        self.with(|can, shared, _| {
+            let state = shared.bus_state;
+            start_recovery(can, shared, state);
+        });
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Driver, &mut Shared<F, C::Instant, N, SLOTS>, usize) -> R) -> R {
@@ -609,16 +649,9 @@ impl<C: Clock, const N: usize, F: ChannelFrame> BusStatus for Can<C, N, F> {
 impl<C: Clock, const N: usize, F: ChannelFrame> Recover for Can<C, N, F> {
     type Error = Error;
 
-    /// Asks the bus-off controller to rejoin, after 128 runs of 11 recessive
-    /// bits. Does nothing if it isn't bus-off (esp-hal checks), or if it was
-    /// asked to already and is still rejoining.
+    /// As [`Can::recover`].
     fn recover(&mut self) -> Result<(), Error> {
-        self.with(|can, shared, _| {
-            if shared.bus_state == BusState::BusOff && !shared.recovering {
-                can.request_bus_off_recovery();
-                shared.recovering = true;
-            }
-        });
+        Can::recover(self);
         Ok(())
     }
 }
