@@ -11,8 +11,9 @@
 //! frame [`Sent`](can_hal::Outcome::Sent) once the controller says it was
 //! transmitted and acknowledged (bxCAN's TXOK), and interleaving those reports
 //! with the frames received in the order they started on the bus, and
-//! [`AsyncReceiveEvents`] to wait for them. It also implements [`BusStatus`],
-//! [`Recover`] and [`Statistics`].
+//! [`AsyncReceiveEvents`] to wait for them. It also implements [`BusStatus`]
+//! and [`Statistics`]. Recovery from bus-off is [`Config::auto_recover`] or
+//! [`Can::recover`].
 //!
 //! The crate drives the controller's registers itself and depends on no HAL:
 //! the application enables the controller's clock, sets up its pins, and
@@ -46,7 +47,7 @@ use core::future::poll_fn;
 use core::task::Poll;
 use core::time::Duration;
 
-use can_hal::{AbortError, AsyncReceiveEvents, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
+use can_hal::{AbortError, AsyncReceiveEvents, BusState, BusStatistics, BusStatus, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, ReceiveEvents, Statistics, TransmitId, TryTransmitError};
 
 pub use state::State;
 pub use timing::BitTiming;
@@ -761,15 +762,6 @@ impl<C: Clock, const N: usize> BusStatus for Status<C, N> {
 /// and its recovery hasn't started.
 const fn starts_recovery(state: BusState, recovering: bool) -> bool {
     matches!(state, BusState::BusOff) && !recovering
-}
-
-impl<C: Clock, const N: usize> Recover for Can<C, N> {
-    type Error = Error;
-
-    /// As [`Can::recover`].
-    fn recover(&mut self) -> Result<(), Error> {
-        Can::recover(self)
-    }
 }
 
 impl<C: Clock, const N: usize> Statistics for Can<C, N> {

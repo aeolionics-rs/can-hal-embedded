@@ -52,7 +52,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use can_hal::{Abort, AbortError, AsyncReceiveEvents, BusState, BusStatistics, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Outcome, ReceiveEvents, Recover, Statistics, Timestamped, TransmitId, TryTransmitError};
+use can_hal::{Abort, AbortError, AsyncReceiveEvents, BusState, BusStatistics, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Outcome, ReceiveEvents, Statistics, Timestamped, TransmitId, TryTransmitError};
 use esp_idf_svc::sys::{ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT, EspError};
 
 use crate::driver::Taken;
@@ -112,10 +112,11 @@ struct Outstanding {
 
 /// The controller as a confirmed channel of can-hal's frames `F` ([`ConfirmedTransmit`] and
 /// [`ReceiveEvents`] for `F`): classic [`CanFrame`]s unless said otherwise, or [`can_hal::Frame`]s,
-/// classic or FD, on a controller that has CAN FD. With [`Recover`], [`BusStatus`] and
-/// [`Statistics`]. Its timestamps are times on the chip's monotonic clock, since boot. For the one
-/// thread that sees to the bus, which reads all that the controller has: the controller's own
-/// [`recv`](Twai::recv) is not for use beside it.
+/// classic or FD, on a controller that has CAN FD. With [`BusStatus`] and [`Statistics`], and
+/// recovery from bus-off by [`recover`](Self::recover) or `auto_recover`. Its timestamps are
+/// times on the chip's monotonic clock, since boot. For the one thread that sees to the bus,
+/// which reads all that the controller has: the controller's own [`recv`](Twai::recv) is not
+/// for use beside it.
 pub struct ConfirmedChannel<F: ChannelFrame = CanFrame> {
     twai: Arc<Twai>,
     capacity: usize,
@@ -434,15 +435,6 @@ impl<F: ChannelFrame + Send> AsyncReceiveEvents<F> for ConfirmedChannel<F> {
             }
             if self.ready.is_some() { Poll::Ready(Ok(())) } else { Poll::Pending }
         })
-    }
-}
-
-impl<F: ChannelFrame> Recover for ConfirmedChannel<F> {
-    type Error = EspError;
-
-    /// As [`ConfirmedChannel::recover`].
-    fn recover(&mut self) -> Result<(), EspError> {
-        ConfirmedChannel::recover(self)
     }
 }
 

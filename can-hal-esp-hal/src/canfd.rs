@@ -66,7 +66,7 @@ use core::time::Duration;
 
 use can_common::ordering::Cause;
 use can_hal::{
-    AbortError, AsyncReceiveEvents, BusErrorKind, BusState, BusStatistics, BusStatus, CanFdFrame, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, Frame, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError,
+    AbortError, AsyncReceiveEvents, BusErrorKind, BusState, BusStatistics, BusStatus, CanFdFrame, CanFrame, CanId, ConfirmedTransmit, ErrorCounters, Event, Filter, Filterable, Frame, ReceiveEvents, Statistics, TransmitId, TryTransmitError,
 };
 use critical_section::Mutex;
 use esp_hal::Blocking;
@@ -643,16 +643,6 @@ impl<C: Clock, const N: usize, F: ChannelFrame> BusStatus for Can<C, N, F> {
                 receive: u8::try_from(can.receive_error_count()).unwrap_or(u8::MAX),
             })
         }))
-    }
-}
-
-impl<C: Clock, const N: usize, F: ChannelFrame> Recover for Can<C, N, F> {
-    type Error = Error;
-
-    /// As [`Can::recover`].
-    fn recover(&mut self) -> Result<(), Error> {
-        Can::recover(self);
-        Ok(())
     }
 }
 
