@@ -9,8 +9,8 @@ of our own. Young: see Known gaps below.
 |---|---|---|---|---|
 | ESP32 | TWAI (classic CAN, SJA1000-like), with errata | `twai` (unstable) | 1.2.3, crates.io | esp 1.97.0.0 |
 | ESP32-S3 | TWAI (classic CAN, SJA1000-like) | `twai` (unstable) | 1.2.3, crates.io | esp 1.97.0.0 |
-| ESP32-C6 | TWAI, two of them | `twai` (unstable) | 1.2.3, crates.io | Rust 1.100.0 |
-| ESP32-C5 | CAN FD (CTU CAN FD core) | `canfd` (unstable) | main, pinned | Rust 1.100.0 |
+| ESP32-C6 | TWAI, two of them | `twai` (unstable) | 1.3, crates.io | Rust 1.100.0 |
+| ESP32-C5 | CAN FD (CTU CAN FD core) | `canfd` (unstable) | 1.3, crates.io | Rust 1.100.0 |
 
 Each channel confirms its transmissions: it implements our fork's
 `ConfirmedTransmit` and `ReceiveEvents`, reporting each frame handed over once
@@ -75,13 +75,13 @@ counts come from [can-common](https://github.com/aeolionics-rs/can-common).
 
 ### Why two esp-hals
 
-`canfd` is on esp-hal's main branch only, and main needs Rust 1.100. For the
+`canfd` is new in esp-hal 1.3, and 1.3 needs Rust 1.100. For the ESP32 and
 S3 that means esp's 1.100.0.0 toolchain, whose Xtensa LLVM miscompiles
 (espressif/llvm-project#139); the esp toolchain stays at 1.97.0.0 until that's
 fixed. esp-hal 1.2.3 builds with 1.97 and has `twai`. So the library asks for
-`esp-hal = "1.2"`, the S3 workspace takes 1.2.3 from crates.io, and the C5
-workspace patches in main at a pinned commit (main still calls itself 1.2.0).
-Each backend only ever compiles against its own chip's esp-hal.
+`esp-hal = "1.2"`, the ESP32 and S3 workspaces take 1.2.3, and the C5 and C6
+workspaces take 1.3. Each backend only ever compiles against its own chip's
+esp-hal.
 
 clippy lints only a workspace's own packages, and the library is a path
 dependency of both chip workspaces, so `check.sh` lints it from its own
@@ -141,7 +141,7 @@ priorities, and `listen` / `interrupts` / `clear_interrupts`.
   got 1 of its 20 frames out. With no limit, all 20, after 95 lost
   arbitrations.
 
-**ESP32, S3 and C6, TWAI.** esp-hal 1.2.3's blocking `twai` sends and receives
+**ESP32, S3 and C6, TWAI.** esp-hal's blocking `twai` sends and receives
 frames, but keeps the interrupts to itself (`listen` is on a private trait)
 and doesn't report whether a transmission succeeded, nor abort one. The
 backend reaches those through the controller's registers
@@ -173,7 +173,7 @@ layout while the chips' PACs name the fields differently.
   for both the channel resets the controller, as ESP-IDF does, saving and
   restoring the configuration and error counters a reset clears. It resets on
   such a bus error, on 62 frames counted, and on any overrun, as esp-hal 1.2.3
-  doesn't see an overrun on the ESP32 (fixed on its main branch); a frame read
+  doesn't see an overrun on the ESP32 (fixed in 1.3); a frame read
   as an overrun happens is dropped as possibly spoiled. A reset loses the
   frames in the FIFO (counted dropped) and cancels the frame being sent, which
   is sent again (or, asked back, reported `Aborted(Unconfirmed)`). Receive

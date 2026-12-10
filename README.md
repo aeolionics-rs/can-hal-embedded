@@ -42,7 +42,7 @@ release workflow regenerates the lockfile before it builds.
   (`cargo run-bxcan-loopback`).
 - `can-hal-esp-hal`: the ESP32's controllers over esp-hal's drivers: the
   ESP32-S3's TWAI (classic CAN, esp-hal 1.2) and the ESP32-C5's CAN FD
-  controller (esp-hal's main branch). It isn't in the workspace: each chip
+  controller (esp-hal 1.3). It isn't in the workspace: each chip
   needs its own toolchain and esp-hal, so it has a workspace per chip, and
   `can-hal-esp-hal/check.sh` lints and builds them. See its README.
 - `can-hal-esp-idf`: the ESP32's TWAI for std Rust on ESP-IDF 6, on its

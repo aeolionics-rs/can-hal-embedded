@@ -50,7 +50,7 @@ jobs:
       - run: cargo clippy -p disco-f072b --target thumbv6m-none-eabi -- -D warnings
       - run: cargo build -p disco-f072b --target thumbv6m-none-eabi
 
-  # The ESP32-C5's backend over esp-hal's main branch, with Rust 1.100. The
+  # The ESP32-C5's backend over esp-hal 1.3, with Rust 1.100. The
   # Xtensa chips' are the `xtensa` job's.
   esp32c5:
     runs-on: ubuntu-latest

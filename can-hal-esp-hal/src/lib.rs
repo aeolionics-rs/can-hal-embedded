@@ -6,10 +6,9 @@
 //! over esp-hal's drivers (both unstable, so esp-hal's `unstable` feature):
 //!
 //! - [`twai`] (features `esp32`, `esp32s3`, `esp32c6`): the classic TWAI controller
-//!   (an SJA1000-like core), over esp-hal 1.2's `twai` driver.
+//!   (an SJA1000-like core), over esp-hal's `twai` driver.
 //! - [`canfd`] (feature `esp32c5`): the CAN FD controller (a CTU CAN FD core)
-//!   of the ESP32-C5, over esp-hal's `canfd` driver, on its main branch only
-//!   so far.
+//!   of the ESP32-C5, over esp-hal's `canfd` driver, new in esp-hal 1.3.
 //!
 //! A chip's feature picks its controller's backend (`twai` or `canfd`, set by
 //! the chip features, not for use alone); a chip with the same controller is

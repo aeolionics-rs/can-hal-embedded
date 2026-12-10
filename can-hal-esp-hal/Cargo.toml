@@ -28,10 +28,11 @@ can-hal = { version = "0.5", git = "https://github.com/aeolionics-rs/can-hal-rs"
 critical-section = "1.2.0"
 # esp-hal's interrupt sets.
 enumset = "1.1"
-# esp-hal 1.2's TWAI driver is non-blocking through nb.
+# esp-hal's TWAI driver is non-blocking through nb.
 nb = "1.1"
-# 1.2 from crates.io for the S3 and C6; the C5's workspace patches in esp-hal's main
-# branch, the only place its `canfd` driver is yet. Both drivers are unstable.
+# 1.2.3 for the ESP32 and S3, whose esp toolchain (1.97) is too old for 1.3; 1.3
+# for the C6, and for the C5, whose `canfd` driver is new in 1.3. Each chip's
+# workspace picks its own. Both drivers are unstable.
 esp-hal = { version = "1.2", features = ["unstable"] }
 
 [lints.cargo]
