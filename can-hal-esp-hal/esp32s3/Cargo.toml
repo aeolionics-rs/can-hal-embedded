@@ -6,7 +6,8 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# Its own workspace: the S3 builds with the esp toolchain against esp-hal 1.2.
+# Its own workspace: the S3 builds with the esp toolchain (1.97) against
+# esp-hal 1.2, as esp-hal 1.3 needs Rust 1.100.
 [workspace]
 
 [dependencies]

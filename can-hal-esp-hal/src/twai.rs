@@ -4,7 +4,7 @@
 
 //! The classic TWAI controller (CAN 2.0; the ESP32's and the ESP32-S3's, and
 //! the ESP32-C6's two) as a can-hal channel with confirmed transmission, over
-//! esp-hal 1.2's `twai` driver. On the ESP32, see the README for the errata
+//! esp-hal's `twai` driver. On the ESP32, see the README for the errata
 //! not yet worked around.
 //!
 //! The application builds esp-hal's [`TwaiConfiguration`] (bit rate, mode,
@@ -701,7 +701,7 @@ impl<C: Clock, const N: usize> Statistics for Can<C, N> {
 ///   at its ACK delimiter, can spoil the data of the next frame received.
 /// - A receive FIFO overrun can leave the FIFO unrecoverable once its count of
 ///   frames reaches 64; ESP-IDF resets from 62. esp-hal 1.2.3 doesn't see
-///   an overrun on the ESP32 (fixed on its main branch), so the overrun bit
+///   an overrun on the ESP32 (fixed in 1.3), so the overrun bit
 ///   is read here and an overrun resets the controller too.
 ///
 /// A reset loses the frames in the FIFO, counted as dropped, and cancels the

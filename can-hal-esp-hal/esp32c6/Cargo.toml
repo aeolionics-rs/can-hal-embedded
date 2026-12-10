@@ -6,16 +6,16 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# Its own workspace: the C6 builds with stable Rust against esp-hal 1.2.
+# Its own workspace: the C6 builds with stable Rust against esp-hal 1.3.
 [workspace]
 
 [dependencies]
 can-hal-esp-hal = { path = "..", features = ["esp32c6"] }
 can-hal = { version = "0.5", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", package = "can-hal-rs", default-features = false }
-esp-hal = { version = "1.2", features = ["esp32c6", "unstable"] }
-esp-bootloader-esp-idf = { version = "0.6", features = ["esp32c6"] }
-esp-backtrace = { version = "0.20", features = ["esp32c6", "panic-handler", "println"] }
-esp-println = { version = "0.18", features = ["esp32c6"] }
+esp-hal = { version = "1.3", features = ["esp32c6", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.7", features = ["esp32c6"] }
+esp-backtrace = { version = "0.21", features = ["esp32c6", "panic-handler", "println"] }
+esp-println = { version = "0.19", features = ["esp32c6"] }
 
 [profile.dev]
 opt-level = "s"
